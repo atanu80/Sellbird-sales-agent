@@ -31,9 +31,11 @@ Five official, public sources, each downloaded once and kept in ``data_dir``:
   licence. Floating support services get "floating support" as well as
   "supported housing".
 
-Only the Supporting People records carry coordinates; every other record has
-``lat``/``lng`` None, so search those by nation, council, town or postcode
-rather than by radius (``search`` does both).
+Only the Supporting People records carry coordinates of their own; every
+other record is placed from its postcode via postcodes.io
+(``sellbird.collectors.postcodes``), so ``search`` works by radius as well as
+by nation, council, town or postcode. A record with no usable postcode has
+``lat``/``lng`` None and only turns up by place.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from sellbird.collectors import postcodes
 from sellbird.collectors.cqc import Location, km_between
 
 logger = logging.getLogger(__name__)
@@ -285,17 +288,22 @@ def _attachment(content: dict, pattern: str) -> str:
 
 def rsh_stock(path: Path) -> dict[str, dict]:
     """{RP code: {"supported": units, "areas": [council, ...]}} from the
-    look-up tool's STOCK_BY_LA sheet."""
+    look-up tool's STOCK_BY_LA sheet. Areas run largest stock first, so the
+    first is where the provider mostly is."""
     out: dict[str, dict] = {}
+    units: dict[str, dict[str, int]] = {}
     for row in xlsx_dicts(path, "STOCK_BY_LA", header_has="RP_Code"):
         code = _clean(row.get("RP_Code")).upper()
         if not code:
             continue
         entry = out.setdefault(code, {"supported": 0, "areas": []})
         entry["supported"] += _int(row.get("LA_SHHOP"))
-        area = _clean(row.get("LA_Nm"))
-        if area and _int(row.get("Total Social Stock")) > 0 and area not in entry["areas"]:
-            entry["areas"].append(area)
+        area, stock = _clean(row.get("LA_Nm")), _int(row.get("Total Social Stock"))
+        if area and stock > 0:
+            per_area = units.setdefault(code, {})
+            per_area[area] = per_area.get(area, 0) + stock
+    for code, per_area in units.items():
+        out[code]["areas"] = sorted(per_area, key=lambda a: (-per_area[a], a))
     return out
 
 
@@ -347,7 +355,108 @@ async def load_england(client, data_dir: Path) -> list[HousingLocation]:
     except Exception as e:  # the list alone is still worth having
         logger.warning("social housing: no RSH stock figures (%s); every English "
                        "provider is marked social housing", e)
-    return read_rsh(list_path, stock)
+    locations = read_rsh(list_path, stock)
+    key = _companies_house_key()
+    if key:
+        try:
+            await match_companies_house(client, key, locations, data_dir)
+        except Exception as e:
+            logger.warning("social housing: Companies House lookup stopped: %s", e)
+    return locations
+
+
+# ── England: the registered office, from Companies House ─────────────────
+#
+# RSH gives a provider's name and nothing else. Companies House, searched by
+# that exact name, gives the registered office (postcode, town) and the
+# company or registered society number: the evidence the website finder
+# needs. Only an exact name match among live entries counts; charities that
+# aren't companies (almshouses, trusts) are simply not found.
+
+CH_SEARCH = "https://api.company-information.service.gov.uk/search/companies"
+CH_DELAY = 0.6            # Companies House allows 600 requests in 5 minutes
+CH_MAX_AGE_DAYS = 180
+_CH_DROP = re.compile(r"\b(the|limited|ltd|plc|cic|c i c|llp)\b")
+_CH_LIVE = {"active", "registered", "", None}
+
+
+def _companies_house_key() -> str:
+    try:
+        from sellbird.config import load_env
+        return (load_env().model_dump().get("companies_house_api_key") or "").strip()
+    except Exception:
+        return ""
+
+
+def ch_name_key(name: str) -> str:
+    """A name as Companies House and RSH would both spell it."""
+    low = (name or "").lower().replace("&", " and ").replace("'", "").replace("’", "")
+    low = re.sub(r"[^a-z0-9]+", " ", low)
+    return re.sub(r"\s+", " ", _CH_DROP.sub(" ", low)).strip()
+
+
+def ch_match(name: str, items: list[dict]) -> dict | None:
+    """The one live Companies House entry whose name is exactly this one."""
+    want = ch_name_key(name)
+    hits = [i for i in items or [] if ch_name_key(i.get("title", "")) == want
+            and i.get("company_status") in _CH_LIVE]
+    if len(hits) != 1:
+        return None
+    item = hits[0]
+    address = item.get("address") or {}
+    return {
+        "company_number": (item.get("company_number") or "").upper(),
+        "postcode": _clean(address.get("postal_code")).upper(),
+        "city": _clean(address.get("locality")),
+        "address": ", ".join(x for x in (_clean(address.get("premises")),
+                                         _clean(address.get("address_line_1"))) if x),
+    }
+
+
+async def match_companies_house(client, api_key: str, locations: list[HousingLocation],
+                                data_dir: Path) -> int:
+    """Fill each English provider's company number and registered office
+    from Companies House. Cached per RSH number; returns how many matched."""
+    cache_path = data_dir / "rsh_companies_house.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    matched, asked = 0, 0
+    for loc in locations:
+        if loc.source != "RSH":
+            continue
+        hit = cache.get(loc.register_number)
+        if not hit or time.time() - hit.get("at", 0) > CH_MAX_AGE_DAYS * 86400:
+            if asked:
+                await asyncio.sleep(CH_DELAY)
+            asked += 1
+            resp = await client.get(CH_SEARCH, params={"q": loc.name, "items_per_page": 10},
+                                    auth=(api_key, ""))
+            if resp.status_code in (401, 429):
+                raise RuntimeError(f"Companies House answered {resp.status_code}")
+            resp.raise_for_status()
+            hit = {"at": time.time(), "match": ch_match(loc.name, resp.json().get("items"))}
+            cache[loc.register_number] = hit
+            if asked % 50 == 0:
+                _save_json(cache, cache_path)
+        match = hit.get("match")
+        if match:
+            matched += 1
+            loc.company_number = loc.company_number or match["company_number"]
+            loc.postcode = loc.postcode or match["postcode"]
+            loc.city = loc.city or match["city"]
+            loc.address = loc.address or match["address"]
+    _save_json(cache, cache_path)
+    logger.info("social housing: %d English providers matched on Companies House", matched)
+    return matched
+
+
+def _save_json(data, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(path)
 
 
 # ── Scotland: Scottish Housing Regulator ─────────────────────────────────
@@ -667,6 +776,11 @@ async def load_register(client, data_dir: Path) -> list[HousingLocation]:
             errors.append(str(e))
     if not out and errors:
         raise RuntimeError("; ".join(errors))
+    # Records with a postcode but no position get the postcode's (postcodes.io,
+    # cached in data_dir); the Supporting People coordinates are kept as they are.
+    placed = await postcodes.place(client, out, data_dir / "postcodes.json")
+    if placed:
+        logger.info("social housing: placed %d records from their postcodes", placed)
     return out
 
 
@@ -717,8 +831,9 @@ def search(locations: list[HousingLocation], term: str, place: str = "",
            coordinate: str = "") -> list[HousingLocation]:
     """The records matching a phrase near a place, nearest first.
 
-    ``coordinate`` ("lat,lng,radius_km") only finds records with coordinates
-    (NI Supporting People services); everything else needs ``place``.
+    ``coordinate`` ("lat,lng,radius_km") wins over ``place`` and finds every
+    record with a position: the Supporting People coordinates, or the
+    record's postcode. The few with neither need ``place``.
     """
     wanted = services_for(term)
     if not wanted:

@@ -172,8 +172,8 @@ async def test_finds_and_saves_the_right_site(state):
     queries = []
     search, pages = clients(
         [("Glenholm Lodge - carehome.co.uk", "https://www.carehome.co.uk/glenholm"),
-         ("Glenholm Lodge | Home", "https://www.glenholmlodge.example.co.uk/")],
-        {"https://www.glenholmlodge.example.co.uk/": page(
+         ("Glenholm Lodge | Home", "https://www.glenholmlodge.example/")],
+        {"https://www.glenholmlodge.example/": page(
             "Glenholm Lodge", "Glenholm Lodge, 1 Example Road, Exampletown EX1 2MP")},
         queries)
     report = await W.run_website_finder(
@@ -182,7 +182,7 @@ async def test_finds_and_saves_the_right_site(state):
     assert report.found == 1 and report.searched == 1 and report.provider == "serper"
     assert queries == ['"Glenholm Lodge - Care Home Service" Exampletown']
     company = await state.get_company(cid)
-    assert company.domain == "glenholmlodge.example.co.uk"
+    assert company.domain == "glenholmlodge.example"
     rows = await state.get_observations(company_id=cid, signal_code="WEBSITE_FOUND")
     assert rows and rows[0]["value_num"] == 0.95
     no_site = await state.get_observations(company_id=cid, signal_code="NO_WEBSITE")
@@ -210,11 +210,11 @@ async def test_unsure_leaves_the_company_alone_and_moves_on(state):
 @pytest.mark.asyncio
 async def test_contact_page_supplies_the_postcode(state):
     await add(state, GLENHOLM.name, "care_inspectorate:CS2099000001")
-    home = "https://glenholm.example.org/"
+    home = "https://glenholm.example/"
     search, pages = clients(
         [("Glenholm Lodge", home)],
         {home: page("Welcome", 'Glenholm Lodge <a href="/contact-us">Contact</a>'),
-         "https://glenholm.example.org/contact-us": page("Contact", "Find us at EX1 2MP")})
+         "https://glenholm.example/contact-us": page("Contact", "Find us at EX1 2MP")})
     report = await W.run_website_finder(
         state, Cfg(), env=SERPER_ENV, search_client=search, page_client=pages,
         lookup=FixedLookup({"CS2099000001": GLENHOLM}))
@@ -224,9 +224,9 @@ async def test_contact_page_supplies_the_postcode(state):
 @pytest.mark.asyncio
 async def test_domain_of_another_company_is_not_taken(state):
     await state.add_company(Company(name="Glenholm Care Partners Ltd",
-                                    domain="glenholm.example.org"))
+                                    domain="glenholm.example"))
     cid = await add(state, GLENHOLM.name, "care_inspectorate:CS2099000001")
-    home = "https://glenholm.example.org/"
+    home = "https://glenholm.example/"
     search, pages = clients([("Glenholm", home)],
                             {home: page("Glenholm", "Glenholm Lodge EX1 2MP")})
     report = await W.run_website_finder(
@@ -344,3 +344,196 @@ async def test_companies_house_cache_supplies_evidence(tmp_path):
     ev = await lookup.evidence(None, {"id": "c9", "name": "Fernbrae Support Ltd",
                                       "external_id": "companies_house:SC999001"})
     assert ev.postcode == "EX9 9ZZ" and "SC999001" in ev.numbers and ev.town == "Exampleton"
+
+
+@pytest.mark.asyncio
+async def test_directory_listing_page_is_never_their_site(state):
+    """A finder site's page about the home has its name, postcode and phone;
+    its homepage doesn't, and its domain doesn't spell the name."""
+    cid = await add(state, GLENHOLM.name, "care_inspectorate:CS2099000001")
+    listing = "https://www.homesfinder.example.com/scotland/glenholm-lodge"
+    search, pages = clients(
+        [("Glenholm Lodge, Exampletown | Homes Finder", listing)],
+        {listing: page("Glenholm Lodge", "Glenholm Lodge, EX1 2MP, 01234 567890"),
+         "https://homesfinder.example.com/": page("Homes Finder", "Find a care home near you")})
+    report = await W.run_website_finder(
+        state, Cfg(), env=SERPER_ENV, search_client=search, page_client=pages,
+        lookup=FixedLookup({"CS2099000001": GLENHOLM}))
+    assert report.found == 0 and (await state.get_company(cid)).domain == ""
+
+
+@pytest.mark.asyncio
+async def test_group_site_that_spells_the_provider_counts(state):
+    await add(state, GLENHOLM.name, "care_inspectorate:CS2099000001")
+    home = "https://glenholmcarepartners.example/"
+    listing = home + "homes/glenholm-lodge"
+    search, pages = clients(
+        [("Glenholm Lodge", listing)],
+        {home: page("Our homes", "Welcome"),
+         listing: page("Glenholm Lodge", "Glenholm Lodge, EX1 2MP")})
+    report = await W.run_website_finder(
+        state, Cfg(), env=SERPER_ENV, search_client=search, page_client=pages,
+        lookup=FixedLookup({"CS2099000001": GLENHOLM}))
+    assert report.found == 1
+
+
+@pytest.mark.parametrize("domain", [
+    "nhs.uk", "carehomeguide.uk", "britdb.com", "glasgowonline.co.uk",
+    "dundee.org.uk", "glasgowcity.hscp.scot", "examplebucket.s3.eu-west-2.amazonaws.com",
+    "exampletowntimes.co.uk",
+])
+def test_seen_directories_are_filtered(domain):
+    assert W.is_directory(domain)
+
+
+# ── English housing associations: no town, only council areas and an RSH number ─
+
+def _rsh_lookup():
+    from sellbird.collectors.social_housing import HousingLocation
+    loc = HousingLocation(
+        id="rsh-L9901", name="Brackenfold Homes Limited", ownership="Organisation",
+        local_authority="Exampleshire; Sampleborough; Littleton; Upton; Downton; Farfield",
+        services=["supported housing"], nation="England", source="RSH",
+        register_number="L9901")
+    lookup = W.RegisterLookup()
+    lookup._index = {"social_housing": {"rsh-L9901": loc}}
+    return lookup
+
+
+@pytest.mark.asyncio
+async def test_rsh_evidence_uses_areas_number_and_a_housing_hint():
+    company = {"id": "c1", "name": "Brackenfold Homes Limited",
+               "external_id": "social_housing:rsh-L9901",
+               "location": "Downton; Exampleshire; Farfield; Littleton; Sampleborough; Upton"}
+    e = await _rsh_lookup().evidence(None, company)
+    assert e.town == "" and e.postcode == ""
+    assert e.areas == ("Exampleshire", "Sampleborough", "Littleton", "Upton", "Downton")
+    assert e.regulator_numbers == ("L9901",)
+    assert e.query() == '"Brackenfold Homes" housing'
+
+
+def test_regulator_number_counts_only_beside_the_regulator():
+    e = W.Evidence(company_id="c1", name="Brackenfold Homes Limited",
+                   regulator_numbers=("4758",))
+    footer = ("Brackenfold Homes Limited is a registered society and is registered "
+              "with the Regulator of Social Housing, no. 4758.")
+    assert W.score_page(e, "example.org", footer)[0] == 0.95
+    assert W.score_page(e, "example.org", "RSH registration 4758. Brackenfold Homes")[0] == 0.95
+    stray = "Brackenfold Homes Limited. Call 0300 4758 111. Regulator of Social Housing."
+    assert W.score_page(e, "example.org", stray)[0] < W.MIN_CONFIDENCE
+
+
+def test_any_council_area_counts_as_the_town():
+    e = W.Evidence(company_id="c1", name="Brackenfold Homes Limited",
+                   areas=("Exampleshire", "Sampleborough"))
+    text = "Brackenfold Homes: affordable homes across Sampleborough"
+    assert W.score_page(e, "brackenfold.example", text)[0] == 0.8
+    assert W.score_page(e, "brackenfold.example", "Brackenfold Homes")[0] < 0.8
+
+
+@pytest.mark.asyncio
+async def test_finds_an_english_housing_association_by_name(state):
+    cid = await add(state, "Brackenfold Homes Limited", "social_housing:rsh-L9901",
+                    location="Downton; Exampleshire; Farfield")
+    home = "https://www.brackenfold.example/"
+    seen: list[str] = []
+    search, pages = clients(
+        [("Brackenfold Homes", home)],
+        {home: page("Brackenfold Homes", "Brackenfold Homes Limited. Registered with the "
+                                         "Regulator of Social Housing (L9901).")},
+        seen)
+    report = await W.run_website_finder(
+        state, Cfg(), env=SERPER_ENV, search_client=search, page_client=pages,
+        lookup=_rsh_lookup())
+    assert report.found == 1
+    assert seen == ['"Brackenfold Homes" housing']
+    assert (await state.get_company(cid)).domain == "brackenfold.example"
+
+
+def test_platform_subdomain_does_not_spell_the_name():
+    assert W.registrable_domain("homes.example-care.co.uk") == "example-care.co.uk"
+    assert W.registrable_domain("nas.learnplatform.example.com") == "example.com"
+    assert not W.domain_spells_name("National Autistic Society", "nas.learnplatform.com")
+    assert W.domain_spells_name("National Autistic Society", "nas.org.uk")
+
+
+@pytest.mark.asyncio
+async def test_page_on_someone_elses_platform_is_skipped(state):
+    cid = await add(state, GLENHOLM.name, "care_inspectorate:CS2099000001")
+    hosted = "https://glenholm.hostedpages.example.com/"
+    search, pages = clients([("Glenholm Lodge", hosted)],
+                            {hosted: page("Glenholm Lodge", "Glenholm Lodge EX1 2MP")})
+    report = await W.run_website_finder(
+        state, Cfg(), env=SERPER_ENV, search_client=search, page_client=pages,
+        lookup=FixedLookup({"CS2099000001": GLENHOLM}))
+    assert report.found == 0 and (await state.get_company(cid)).domain == ""
+
+
+@pytest.mark.asyncio
+async def test_subdomain_of_their_own_domain_saves_the_registered_domain(state):
+    cid = await add(state, GLENHOLM.name, "care_inspectorate:CS2099000001")
+    sub = "https://homes.glenholmlodge.example/"
+    search, pages = clients(
+        [("Glenholm Lodge", sub)],
+        {sub: page("Glenholm Lodge", "Glenholm Lodge EX1 2MP")})
+    report = await W.run_website_finder(
+        state, Cfg(), env=SERPER_ENV, search_client=search, page_client=pages,
+        lookup=FixedLookup({"CS2099000001": GLENHOLM}))
+    assert report.found == 1
+    assert (await state.get_company(cid)).domain == "glenholmlodge.example"
+
+
+def test_landlord_whole_name_in_domain_with_housing_on_the_page():
+    e = W.Evidence(company_id="c1", name="Brackenfold Group Limited",
+                   sector_words=W.HOUSING_WORDS)
+    housing = "Brackenfold Group: homes for rent, support for our tenants"
+    assert W.score_page(e, "brackenfold.example", housing)[0] == 0.8
+    # Not about housing: a namesake.
+    assert W.score_page(e, "brackenfold.example", "Brackenfold Group software")[0] < 0.8
+    # Only part of the name in the domain.
+    e2 = W.Evidence(company_id="c1", name="Brackenfold Silverdale Society",
+                    sector_words=W.HOUSING_WORDS)
+    text = "Brackenfold Silverdale Society housing for older people"
+    assert W.score_page(e2, "silverdalecafe.example", text)[0] < 0.8
+    # Registers other than social housing don't get this rule.
+    e3 = W.Evidence(company_id="c1", name="Brackenfold Group Limited")
+    assert W.score_page(e3, "brackenfold.example", housing)[0] < 0.8
+
+
+@pytest.mark.parametrize("domain", ["mutualhomeexchange.co.uk", "housing-ombudsman.org.uk",
+                                    "charitycompare.org.uk"])
+def test_housing_directories_are_filtered(domain):
+    assert W.is_directory(domain)
+
+
+def test_whole_name_must_be_most_of_the_domain():
+    assert W.domain_holds_whole_name("Brackenfold Group Limited", "brackenfoldgroup.example")
+    assert W.domain_holds_whole_name("Brackenfold Housing", "brackenfold-housing.example")
+    assert not W.domain_holds_whole_name("Brackenfold", "riverofbrackenfold.example")
+
+
+def test_a_domain_that_only_spells_the_town_doesnt_spell_the_name():
+    e = W.Evidence(company_id="c1", name="Exampleton Church Charities", town="Exampleton")
+    text = "Exampleton Church Charities, Exampleton"
+    assert W.score_page(e, "exampleton.example", text)[0] < W.MIN_CONFIDENCE
+    assert W.score_page(e, "exampletonchurchcharities.example", text)[0] == 0.8
+
+
+@pytest.mark.asyncio
+async def test_rsh_provider_with_a_registered_office_from_companies_house():
+    from sellbird.collectors.social_housing import HousingLocation
+    loc = HousingLocation(
+        id="rsh-L9902", name="Brackenfold Housing Society Limited", ownership="Organisation",
+        local_authority="Exampleshire; Sampleborough", city="Exampleton",
+        postcode="EX9 1AA", company_number="IP01234R", source="RSH",
+        register_number="L9902")
+    lookup = W.RegisterLookup()
+    lookup._index = {"social_housing": {"rsh-L9902": loc}}
+    e = await lookup.evidence(None, {"id": "c2", "name": loc.name,
+                                     "external_id": "social_housing:rsh-L9902",
+                                     "location": "Exampleshire; Sampleborough"})
+    assert e.query() == '"Brackenfold Housing Society" Exampleton'
+    assert e.postcode == "EX9 1AA" and e.areas == ("Exampleshire", "Sampleborough")
+    assert {"IP01234R", "1234R"} <= set(e.numbers)
+    footer = "Brackenfold Housing Society is a registered society no. 1234R."
+    assert W.score_page(e, "example.org", footer)[0] == 0.95

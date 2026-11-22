@@ -15,7 +15,25 @@ from xml.sax.saxutils import escape
 import httpx
 import pytest
 
+from sellbird.collectors import postcodes as P
 from sellbird.collectors import social_housing as SH
+
+# Invented positions for some fixture postcodes. BT99 1ZZ is also a Supporting
+# People postcode, placed away from that record's own coordinates on purpose.
+POSITIONS = {"G99 1AB": (55.86, -4.25), "CF99 1AA": (51.48, -3.18),
+             "BT99 1ZZ": (54.0, -6.5)}
+
+
+def fake_postcodes_io(request, positions):
+    """postcodes.io's bulk lookup, answering from ``positions``; every other
+    postcodes.io address is a 404 (unknown postcode, district)."""
+    if request.method == "POST" and str(request.url) == P.BULK:
+        asked = json.loads(request.content)["postcodes"]
+        return httpx.Response(200, json={"status": 200, "result": [
+            {"query": pc, "result": ({"latitude": positions[pc][0],
+                                      "longitude": positions[pc][1]}
+                                     if pc in positions else None)} for pc in asked]})
+    return httpx.Response(404)
 
 ASSETS = "https://assets.publishing.service.gov.uk/media"
 
@@ -241,6 +259,8 @@ class Remote:
         self.calls.append(url)
         if request.url.host in self.down:
             return httpx.Response(503)
+        if request.url.host == "api.postcodes.io":
+            return fake_postcodes_io(request, POSITIONS)
         if url in self.files:
             return httpx.Response(200, content=self.files[url])
         if url == SH.RSH_LIST_PAGE:
@@ -282,6 +302,7 @@ class Remote:
 @pytest.fixture(autouse=True)
 def no_delay(monkeypatch):
     monkeypatch.setattr(SH, "PAGE_DELAY", 0)
+    monkeypatch.setattr(SH, "_companies_house_key", lambda: "")
 
 
 @pytest.fixture
@@ -461,9 +482,29 @@ async def test_search_by_term_and_place(remote, tmp_path):
     assert ids(SH.search(locs, "social housing", "EH99")) == {"shr-901"}
     assert ids(SH.search(locs, "social housing", "BT")) >= {"ni-R91", "ni-R92", "ni-sp-1001"}
     assert "rsh-L9001" in ids(SH.search(locs, "social landlord", "UK"))
-    # Radius search only finds what has coordinates, nearest first.
+    # Radius search finds what has a position, nearest first.
     near = SH.search(locs, "supported accommodation", coordinate="54.6,-5.9,10")
     assert [h.id for h in near] == ["ni-sp-1001", "ni-sp-1003"]
+
+
+@pytest.mark.asyncio
+async def test_records_are_placed_from_their_postcodes(remote, tmp_path):
+    locs = await _load(remote, tmp_path / "sh")
+    by_postcode = {}
+    for loc in locs:
+        by_postcode.setdefault(loc.postcode, []).append(loc)
+    glasgow = by_postcode["G99 1AB"][0]
+    assert (glasgow.lat, glasgow.lng) == (55.86, -4.25)
+    assert {(l.lat, l.lng) for l in by_postcode["CF99 1AA"]} == {(51.48, -3.18)}
+    # A record with its own coordinates keeps them.
+    hostel = next(l for l in locs if l.id == "ni-sp-1001")
+    assert (hostel.lat, hostel.lng) == (54.6, -5.9)
+    near = SH.search(locs, "housing association", coordinate="55.86,-4.25,5")
+    assert glasgow.id in {h.id for h in near}
+    # The positions are cached, so the next load asks postcodes.io nothing.
+    remote.calls.clear()
+    await _load(remote, tmp_path / "sh")
+    assert not any("postcodes.io" in c for c in remote.calls)
 
 
 def test_welsh_legal_status_numbers():
@@ -473,3 +514,58 @@ def test_welsh_legal_status_numbers():
     assert SH._wg_company_number("Company limited by guarantee 123456") == "00123456"
     assert SH._wg_company_number("Charity Commission Standard Registration 999999") == ""
     assert SH._wg_company_number("") == ""
+
+
+# ── Companies House: the registered office of an English provider ────────
+
+
+def test_companies_house_match_is_exact_and_live():
+    items = [
+        {"title": "SAMPLE SUPPORT HOUSING LIMITED", "company_number": "01234567",
+         "company_status": "active",
+         "address": {"premises": "1", "address_line_1": "Sample Street",
+                     "locality": "Sampleford", "postal_code": "SF1 2AB"}},
+        {"title": "SAMPLE SUPPORT HOUSING (NORTH) LIMITED", "company_number": "07654321",
+         "company_status": "active", "address": {"postal_code": "SF9 9ZZ"}},
+    ]
+    assert SH.ch_match("Sample Support Housing Ltd", items) == {
+        "company_number": "01234567", "postcode": "SF1 2AB", "city": "Sampleford",
+        "address": "1, Sample Street"}
+    dissolved = [dict(items[0], company_status="dissolved")]
+    assert SH.ch_match("Sample Support Housing Ltd", dissolved) is None
+    assert SH.ch_match("Sample Support", items) is None
+    society = [{"title": "EXAMPLETON HOMES LIMITED", "company_number": "IP09001R",
+                "company_status": "active"}]
+    assert SH.ch_match("Exampleton Homes Limited", society)["company_number"] == "IP09001R"
+
+
+@pytest.mark.asyncio
+async def test_english_providers_get_their_registered_office(remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(SH, "_companies_house_key", lambda: "test-key")
+    monkeypatch.setattr(SH, "CH_DELAY", 0)
+    asked = []
+    base = remote.handler
+
+    def handler(request):
+        if str(request.url).startswith(SH.CH_SEARCH):
+            q = request.url.params["q"]
+            asked.append(q)
+            items = [{"title": "SAMPLE SUPPORT HOUSING LTD", "company_number": "01234567",
+                      "company_status": "active",
+                      "address": {"locality": "Sampleford", "postal_code": "SF1 2AB"}}]
+            return httpx.Response(200, json={"items": items if q.startswith("Sample") else []})
+        return base(request)
+
+    remote.handler = handler
+    data_dir = tmp_path / "sh"
+    locs = _by_id(await _load(remote, data_dir))
+    found = locs["rsh-9002"]
+    assert (found.company_number, found.postcode, found.city) == ("01234567", "SF1 2AB",
+                                                                  "Sampleford")
+    assert locs["rsh-L9001"].company_number == "" and locs["rsh-L9001"].postcode == ""
+    assert len(asked) == 3                                # one search per provider
+    # Cached: refreshing England asks again for nobody.
+    asked.clear()
+    async with remote.client() as client:
+        await SH.load_england(client, data_dir)
+    assert asked == []

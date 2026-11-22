@@ -72,6 +72,18 @@ class Evidence:
     postcode: str = ""
     phone: str = ""
     numbers: tuple[str, ...] = ()         # registration and company numbers
+    # Where else the company works (an English housing association's council
+    # areas): the town check passes on any of them.
+    areas: tuple[str, ...] = ()
+    # Short regulator numbers ("L1234", "4758") that only count next to the
+    # regulator's name, where a footer says "registered with the Regulator of
+    # Social Housing, no. L1234".
+    regulator_numbers: tuple[str, ...] = ()
+    hint: str = ""                        # a word for the search when there's no town
+    # For a registered landlord with no town to check: the name on the page,
+    # every distinctive word of it in the domain, and one of these words on
+    # the page is enough (0.8).
+    sector_words: tuple[str, ...] = ()
 
     def names(self) -> list[str]:
         out = []
@@ -83,8 +95,11 @@ class Evidence:
         return out
 
     def query(self) -> str:
-        place = self.town or self.postcode
-        return f'"{self.name}" {place}'.strip() if self.name else ""
+        place = self.town or self.postcode or self.hint
+        # Sites write "Acme Housing Association", rarely "... Limited".
+        name = re.sub(r"\s+", " ", _LEGAL_SUFFIX.sub(" ", self.name or "")).strip(" ,.") \
+            or self.name
+        return f'"{name}" {place}'.strip() if name else ""
 
 
 # Words that say what kind of organisation it is, not which one.
@@ -120,13 +135,24 @@ def name_on_page(name: str, page_words: set[str]) -> bool:
     return bool(tokens) and all(t in page_words for t in tokens)
 
 
+_SECOND_LEVEL = frozenset(("co", "org", "ac", "gov", "ltd", "plc", "me", "net", "nhs",
+                           "police", "sch", "com", "nic"))
+
+
+def registrable_domain(domain: str) -> str:
+    """The part someone registers: barchester.com for homes.barchester.com,
+    acme.co.uk for www.acme.co.uk."""
+    labels = normalize_domain(domain).split(".")
+    if len(labels) >= 3 and labels[-2] in _SECOND_LEVEL and len(labels[-1]) == 2:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
 def domain_spells_name(name: str, domain: str) -> bool:
-    """The domain carries the name's distinctive words or its initials."""
-    host = normalize_domain(domain)
-    labels = host.split(".")
-    # The registrable label: "acme" in acme.co.uk, sunnyside in sunnyside.org
-    stem = re.sub(r"[^a-z0-9]", "", "".join(
-        lbl for lbl in labels[:-1] if lbl not in ("co", "org", "ltd", "plc", "me", "net", "ac", "gov")))
+    """The registered domain carries the name's distinctive words or its
+    initials. Only the registered label counts: nas.someplatform.com is a
+    page on someone else's platform, not the society's own domain."""
+    stem = re.sub(r"[^a-z0-9]", "", registrable_domain(domain).split(".")[0])
     if not stem:
         return False
     tokens = distinctive_tokens(name)
@@ -135,6 +161,43 @@ def domain_spells_name(name: str, domain: str) -> bool:
     words = [w for w in _norm_words(_LEGAL_SUFFIX.sub(" ", name)) if w not in ("of", "the", "and")]
     initials = "".join(w[0] for w in words)
     return len(initials) >= 3 and stem.startswith(initials)
+
+
+def domain_holds_whole_name(name: str, domain: str) -> bool:
+    """Stricter than ``domain_spells_name``: EVERY distinctive word of the
+    name is in the registered domain (abri.co.uk for "Abri Group Limited",
+    not silverdalecafe.co.uk for "Abbeyfield Silverdale Society")."""
+    stem = re.sub(r"[^a-z0-9]", "", registrable_domain(domain).split(".")[0])
+    tokens = distinctive_tokens(name)
+    if not stem or sum(map(len, tokens)) < 4 or not all(t in stem for t in tokens):
+        return False
+    # And the name is most of the domain: what's left once the name's own
+    # words and common filler are taken out is at most a few letters
+    # (acisgroup holds "Acis Group"; riverofrefuge doesn't hold "Refuge").
+    rest = stem
+    for word in sorted(set(_norm_words(name)) | set(_DOMAIN_FILLER), key=len, reverse=True):
+        rest = rest.replace(word, "")
+    return len(rest) <= 3
+
+
+_DOMAIN_FILLER = ("group", "housing", "homes", "home", "living", "trust", "association",
+                  "society", "uk", "ha", "hg", "the", "and", "ltd", "cic", "online", "org",
+                  "of", "almshouses", "almshouse", "charity", "charities")
+
+
+def domain_is_just_a_place(domain: str, places) -> bool:
+    """The registered domain is nothing but the town or a council area
+    ("coventry.org.uk"): a council or city portal, never proof it's this
+    organisation, whatever the name says."""
+    stem = re.sub(r"[^a-z0-9]", "", registrable_domain(domain).split(".")[0])
+    words = {w for p in places for w in _norm_words(p)}
+    joined = {"".join(_norm_words(p)) for p in places if p}
+    if not stem or not words:
+        return False
+    rest = stem
+    for word in sorted(joined | words, key=len, reverse=True):
+        rest = rest.replace(word, "")
+    return rest == ""
 
 
 _POSTCODE_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b")
@@ -170,6 +233,31 @@ def number_on_page(number: str, upper_text: str) -> bool:
     return re.search(pattern, upper_text) is not None
 
 
+# What a housing association's footer says just before its regulator number:
+# "Registered with the Regulator of Social Housing (no. L1234)", "RSH
+# registration number 4758", "Registered Provider of Social Housing 4758".
+MAX_AREAS = 5
+HOUSING_WORDS = ("housing", "tenant", "tenants", "residents", "landlord", "tenancy",
+                 "rent")
+_REGULATOR_WORDS = (r"(REGULATOR\s+OF\s+SOCIAL\s+HOUSING|SOCIAL\s+HOUSING\s+REGULATOR|\bRSH\b"
+                    r"|SCOTTISH\s+HOUSING\s+REGULATOR"
+                    r"|HOMES\s+ENGLAND|HOUSING\s+CORPORATION|REGISTERED\s+PROVIDER"
+                    r"|REGISTERED\s+SOCIAL\s+LANDLORD)")
+
+
+def regulator_number_on_page(number: str, upper_text: str) -> bool:
+    """A short regulator number, counted only within a sentence's reach of
+    the regulator's name, so "4758" in a phone number or price never does."""
+    number = (number or "").strip().upper()
+    if len(number) < 3:
+        return False
+    # Not one group of a phone number either ("0300 4758 111").
+    num = r"(?<![A-Z0-9])(?<!\d )" + re.escape(number) + r"(?! \d)(?![A-Z0-9])"
+    near = r"[^;|\n]{0,60}?"
+    return re.search(_REGULATOR_WORDS + near + num, upper_text) is not None or \
+        re.search(num + near + _REGULATOR_WORDS, upper_text) is not None
+
+
 def html_text(html: str) -> str:
     html = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", html or "")
     html = re.sub(r"(?s)<!--.*?-->", " ", html)
@@ -181,8 +269,24 @@ def html_text(html: str) -> str:
 # On top of discovery's junk filter, the UK-specific ones a care provider's
 # name search turns up first.
 EXTRA_JUNK = tuple(re.compile(p, re.I) for p in (
-    r"\.(gov|nhs|ac|police|mod|sch)\.uk$",
-    r"(^|\.)(gov\.scot|gov\.wales|gov\.je|gov\.gg|gov\.im)$",
+    r"(^|\.)(gov|nhs|ac|police|mod|sch|ico\.org)\.uk$",
+    r"(^|\.)(gov\.scot|gov\.wales|gov\.je|gov\.gg|gov\.im|hscp\.scot)$",
+    r"hscp\.scot$",
+    # cloud storage and file hosts: a document, never a company's site
+    r"(amazonaws\.com|cloudfront\.net|googleusercontent\.com|blob\.core\.windows\.net)$",
+    # care directories and finders seen matching care homes by name
+    r"(^|\.)(carehomeguide|britdb|care-home|thecarepanel|doineedacarehome|careverified"
+    r"|carefacts|careopinion|liveincaredirect|docorix|findcarescotland|findcareuk|findyourroom"
+    r"|thecarefinder|trustedcare|inspectedcare|guide2care|carescopeintel|caresourcer|carehomeos"
+    r"|memorycarehomes|luxurycarehomes|bedbureau|aliss|healthgps|mycare|mobility|elder"
+    r"|hygienecheck|hygieneratings|whorunsit|ukgovscan|ukpostcodecheck|streetlist|firstreport"
+    r"|opencharities|lursoft|tinytax|nexok|nurses|patient|studysmarter|wirralinfobank|portlanduk"
+    r"|administrator|eatible|carehearted)\.",
+    # city portals and local listings sites: glasgowonline.co.uk, dundee.org.uk
+    r"(^|\.)[a-z]+(online|city|guide|info|directory|listings?)\.(co\.uk|org\.uk|com|uk)$",
+    r"^(glasgow|edinburgh|dundee|aberdeen|inverness|perth|stirling|belfast|derry|leicester"
+    r"|maidstone|bristol|yorkshire|manchester|london|cardiff|swansea|jersey)\.(co\.uk|org\.uk|com|uk|london)$",
+    r"(times|courier|advertiser|chronicle|gazette|news)\.(co\.uk|com)$",
     r"(^|\.)(cqc\.org\.uk|careinspectorate\.(com|scot)|careinspectorate\.wales|rqia\.org\.uk|carecommission\.je)$",
     r"(^|\.)(company-information\.service\.gov\.uk|opencorporates|endole|companycheck|companieslist"
     r"|bizdb|checkcompany|companyhub|find-and-update|suite\.endole|dnb|kompass|globaldatabase)\.",
@@ -198,6 +302,10 @@ EXTRA_JUNK = tuple(re.compile(p, re.I) for p in (
     r"(^|\.)(wikipedia|bbc|theguardian|dailyrecord|heraldscotland|scotsman|belfasttelegraph"
     r"|jerseyeveningpost|bailiwickexpress|pressandjournal|thecourier)\.",
     r"(^|\.)(google|goo\.gl|bing|maps\.apple|waze|what3words|streetcheck|zoopla|rightmove|onthemarket)\.",
+    # social housing: exchanges, ombudsman, sector press and comparison sites
+    r"(^|\.)(mutualhomeexchange|homeswapper|housemove|housing-ombudsman|housingombudsman"
+    r"|thetenantsvoice|insidehousing|housing\.org|nhf|charitycompare|neighbourly|datalog"
+    r"|govmarket|socialhousing|24housing|housingtoday|tpas|homesengland)\.",
 ))
 
 
@@ -232,13 +340,17 @@ def score_page(ev: Evidence, domain: str, text: str) -> tuple[float, list[str]]:
     phone = bool(norm_phone(ev.phone)) and norm_phone(ev.phone) in page_phones(text)
     if phone:
         reasons.append("phone")
-    number = next((n for n in ev.numbers if number_on_page(n, upper)), "")
+    number = next((n for n in ev.numbers if number_on_page(n, upper)), "") or \
+        next((n for n in ev.regulator_numbers if regulator_number_on_page(n, upper)), "")
     if number:
         reasons.append(f"number {number}")
-    spelled = any(domain_spells_name(n, domain) for n in ev.names())
+    places = (ev.town, *ev.areas)
+    spelled = (any(domain_spells_name(n, domain) for n in ev.names())
+               and not domain_is_just_a_place(domain, places))
     if spelled:
         reasons.append("domain")
-    town = bool(ev.town) and all(w in words for w in _norm_words(ev.town))
+    town = any(_norm_words(place) and all(w in words for w in _norm_words(place))
+               for place in (ev.town, *ev.areas))
     if town:
         reasons.append("town")
 
@@ -248,6 +360,11 @@ def score_page(ev: Evidence, domain: str, text: str) -> tuple[float, list[str]]:
     elif identifier and spelled:
         conf = 0.9
     elif named and spelled and town:
+        conf = 0.8
+    elif (named and ev.sector_words and any(w in words for w in ev.sector_words)
+          and not domain_is_just_a_place(domain, places)
+          and any(domain_holds_whole_name(n, domain) for n in ev.names())):
+        reasons.append("whole name in domain, housing")
         conf = 0.8
     elif named and spelled:
         conf = 0.65
@@ -335,17 +452,45 @@ class RegisterLookup:
         if prefix == "companies_house":
             numbers.append(ident)
         numbers += company.get("numbers") or []
+        # A registered society's footer prints "Registered society no. 15920R",
+        # not Companies House's "IP15920R".
+        numbers += [re.sub(r"^IP0*", "", n.upper()) for n in numbers
+                    if re.fullmatch(r"IP\d+R", (n or "").upper())]
         others = tuple(n for n in (getattr(loc, "provider_name", "") if loc else "",)
                        if n and n.lower() != (company.get("name") or "").lower())
+        town = (getattr(loc, "city", "") or getattr(loc, "local_authority", "")
+                if loc is not None else "") or company.get("location") or ""
+        areas: tuple[str, ...] = ()
+        council = getattr(loc, "local_authority", "") if loc is not None else ""
+        if ";" in council or ";" in town:
+            # An English housing association has no town of its own, only the
+            # council areas it owns homes in, largest first (and, when
+            # Companies House knew it, its registered office's town): any of
+            # the first few on its site will do.
+            listed = council if ";" in council else town
+            areas = tuple(a.strip() for a in listed.split(";") if a.strip())[:MAX_AREAS]
+            if ";" in town:
+                town = ""
+        regulator = ()
+        hint = ""
+        sector: tuple[str, ...] = ()
+        if prefix == "social_housing" and loc is not None:
+            regulator = tuple(n for n in (getattr(loc, "register_number", ""),) if n)
+            hint = "housing" if not town else ""
+            sector = HOUSING_WORDS
         return Evidence(
             company_id=company["id"],
             name=company.get("name") or "",
             other_names=others,
-            town=(getattr(loc, "city", "") if loc else "") or company.get("location") or "",
+            town=town,
             postcode=getattr(loc, "postcode", "") if loc else "",
             phone=(getattr(loc, "phone", "") if loc else "") or company.get("phone") or "",
             numbers=tuple(dict.fromkeys(n.strip() for n in numbers
                                         if n and len(n.strip()) >= 5)),
+            areas=areas,
+            regulator_numbers=regulator,
+            hint=hint,
+            sector_words=sector,
         )
 
 
@@ -424,26 +569,38 @@ async def _fetch(client, url: str) -> str:
 _CONTACT_HREF = re.compile(r"""href=["']([^"'#]*contact[^"'#]*)["']""", re.I)
 
 
+def owns_site(ev: Evidence, domain: str, homepage_text: str) -> bool:
+    """Is this site the company's own, not a page about it on someone else's?
+
+    A directory's listing page carries the name, postcode and phone just as
+    the company's own site does, so page evidence alone can't tell them
+    apart. What a directory never has is the company's name on its own
+    homepage, or a domain that spells it.
+    """
+    if any(domain_spells_name(n, domain) for n in ev.names()):
+        return True
+    words = set(_norm_words(homepage_text))
+    return bool(homepage_text) and any(name_on_page(n, words) for n in ev.names())
+
+
 async def check_candidate(page_client, ev: Evidence, domain: str, url: str) -> Match:
     """Read the result page, the homepage and, if still unsure, a contact page."""
-    pages, seen = [], set()
     home = f"https://{domain}/"
-    best, reasons = 0.0, []
-    homepage_html = ""
-    for target in (url, home):
-        if not target or target.rstrip("/") in seen:
-            continue
-        seen.add(target.rstrip("/"))
-        html = await _fetch(page_client, target)
-        if target == home:
-            homepage_html = html
+    homepage_html = await _fetch(page_client, home)
+    if not homepage_html:
+        homepage_html = await _fetch(page_client, f"https://www.{domain}/")
+    homepage_text = html_text(homepage_html) if homepage_html else ""
+    pages = [homepage_text] if homepage_text else []
+    seen = {home.rstrip("/"), f"https://www.{domain}"}
+    best, reasons = score_page(ev, domain, " ".join(pages)) if pages else (0.0, [])
+    if best < 0.95 and url and url.rstrip("/") not in seen:
+        seen.add(url.rstrip("/"))
+        html = await _fetch(page_client, url)
         if html:
             pages.append(html_text(html))
             best, reasons = score_page(ev, domain, " ".join(pages))
-            if best >= 0.95:
-                break
-    if best < 0.95 and pages:
-        m = _CONTACT_HREF.search(homepage_html or "")
+    if best < 0.95 and homepage_html:
+        m = _CONTACT_HREF.search(homepage_html)
         if m:
             contact = urljoin(home, m.group(1))
             if normalize_domain(contact) == domain and contact.rstrip("/") not in seen:
@@ -451,6 +608,9 @@ async def check_candidate(page_client, ev: Evidence, domain: str, url: str) -> M
                 if html:
                     pages.append(html_text(html))
                     best, reasons = score_page(ev, domain, " ".join(pages))
+    if best and not owns_site(ev, domain, homepage_text):
+        best = min(best, 0.5)
+        reasons = reasons + ["not on their homepage"]
     return Match(domain=domain, url=url or home, confidence=best, reasons=reasons)
 
 
@@ -458,12 +618,17 @@ async def find_website(page_client, ev: Evidence, results) -> list[Match]:
     """Check the top results that aren't directories."""
     matches, seen = [], set()
     for biz in results:
-        domain = normalize_domain(biz.domain or biz.website)
-        if not domain or domain in seen:
+        host = normalize_domain(biz.domain or biz.website)
+        if not host or is_directory(host, biz.raw_title or ""):
+            continue
+        domain = registrable_domain(host)
+        if domain != host and not any(domain_spells_name(n, domain) for n in ev.names()):
+            # A subdomain whose registered domain isn't theirs: their page on
+            # a hosting, learning or blogging platform, never their website.
+            continue
+        if domain in seen or is_directory(domain):
             continue
         seen.add(domain)
-        if is_directory(domain, biz.raw_title or ""):
-            continue
         matches.append(await check_candidate(page_client, ev, domain, biz.website))
         if len(matches) >= CANDIDATES_PER_COMPANY or matches[-1].confidence >= 0.95:
             break
