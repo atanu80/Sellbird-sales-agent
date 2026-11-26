@@ -1555,9 +1555,11 @@ class ScavioSearch(ScavioProvider):
 # ── The other UK registers ────────────────────────────────────────────
 #
 # Each regulator's reader (sellbird.collectors.<module>) returns cqc.Location
-# records. Most have no coordinates, so these providers search by place
-# name: a nation ("Scotland") means the whole register, anything else is
-# matched against the town, council, address and postcode area.
+# records. A nation ("Scotland") means the whole register. Anything else is
+# matched against the town, council, address and postcode area, or, for the
+# readers that place records from their postcodes (social housing, charities,
+# contracts), searched by radius around the town, nearest first, with the
+# records that have no position still matched by name.
 
 NATION_NAMES = {"england", "scotland", "wales", "northern ireland", "uk",
                 "united kingdom", "isle of man", "jersey", "guernsey"}
@@ -1573,6 +1575,62 @@ def register_place_matches(loc, place: str) -> bool:
         return True
     area = (getattr(loc, "postcode", "") or "").lower().split(" ")[0]
     return bool(area) and area == first
+
+
+def register_radius(place: str, coordinate: str) -> tuple[float, float, float] | None:
+    """(lat, lng, radius_km) to search around, or None for a place-name search.
+
+    A nation ("Scotland") is always a place-name search: its geocoded centre
+    and a town-sized radius would miss most of it. ``coordinate`` is
+    "lat,lng,radius_km", 25 km when the radius is missing, as in ``cqc.search``.
+    """
+    first = (place or "").split(",")[0].strip().lower()
+    if not coordinate or first in NATION_NAMES:
+        return None
+    parts = [p.strip() for p in (coordinate.split(",") + ["", ""])[:3]]
+    try:
+        return float(parts[0]), float(parts[1]), float(parts[2] or 25)
+    except ValueError:
+        return None
+
+
+def unplaced(loc) -> bool:
+    return getattr(loc, "lat", None) is None or getattr(loc, "lng", None) is None
+
+
+def register_near(locations, place: str, coordinate: str = "") -> list:
+    """The records for a place: within its radius, nearest first, when there's
+    a coordinate, then records with no position that match the place by name.
+
+    Without a usable coordinate (see ``register_radius``) it's place-name
+    matching only, in the register's own order.
+    """
+    from sellbird.collectors.cqc import km_between
+
+    point = register_radius(place, coordinate)
+    if point is None:
+        return [loc for loc in locations if register_place_matches(loc, place)]
+    lat, lng, radius = point
+    near, by_name = [], []
+    for loc in locations:
+        if not unplaced(loc):
+            d = km_between(lat, lng, loc.lat, loc.lng)
+            if d <= radius:
+                near.append((d, loc))
+        elif register_place_matches(loc, place):
+            by_name.append(loc)
+    near.sort(key=lambda pair: pair[0])
+    return [loc for _, loc in near] + by_name
+
+
+def module_near(search, locations, term: str, place: str, coordinate: str = "") -> list:
+    """``register_near`` for a reader with its own ``search(locs, term, place,
+    coordinate)``: its radius search, then its place-name matches that have
+    no position (a reader's radius search drops those)."""
+    if register_radius(place, coordinate) is None:
+        return list(search(locations, term, place, ""))
+    near = list(search(locations, term, "", coordinate))
+    return near + [loc for loc in search(locations, term, place, "") if unplaced(loc)]
 
 
 class RegisterProvider(DiscoveryProvider):
@@ -1620,11 +1678,9 @@ class RegisterProvider(DiscoveryProvider):
     def _search(self, locations, query):
         from sellbird.collectors import cqc
         wanted = cqc.services_for(query.term)
-        for loc in locations:
-            if wanted and not wanted.intersection(loc.services):
-                continue
-            if register_place_matches(loc, query.location):
-                yield loc
+        picked = [loc for loc in locations
+                  if not wanted or wanted.intersection(loc.services)]
+        return register_near(picked, query.location, query.coordinate)
 
     async def fetch(self, client, env, query):
         from sellbird.collectors import cqc
@@ -1712,13 +1768,15 @@ class SocialHousingRegister(RegisterProvider):
     blurb = ("Registered social landlords in England, Scotland, Wales and Northern "
              "Ireland, flagged where they run supported housing, plus Northern "
              "Ireland's Supporting People services. Free.")
+    needs_coordinates = True     # towns become a radius (Nominatim, cached)
     free_tier = "unlimited (open data)"
     signup_url = "https://www.gov.uk/government/publications/registered-providers-of-social-housing"
     caveat = ("Landlords, not care services: search 'supported housing provider' "
               "or 'floating support service' by nation or place name.")
 
     def _search(self, locations, query):
-        return self._mod().search(locations, query.term, query.location, "")
+        return module_near(self._mod().search, locations, query.term,
+                           query.location, query.coordinate)
 
 
 class CharitiesRegister(RegisterProvider):
@@ -1728,6 +1786,7 @@ class CharitiesRegister(RegisterProvider):
     blurb = ("Active charities in England, Wales and Northern Ireland whose stated "
              "activities include supported housing, floating support or tenancy "
              "support, with income of 100k or more. Free.")
+    needs_coordinates = True     # towns become a radius (Nominatim, cached)
     free_tier = "unlimited (open data)"
     signup_url = "https://register-of-charities.charitycommission.gov.uk/register/full-register-download"
     caveat = ("Scotland's register (OSCR) is left out: its terms forbid direct "
@@ -1741,6 +1800,7 @@ class ContractsRegister(RegisterProvider):
     blurb = ("Organisations councils pay for floating support, housing-related "
              "support and supported housing, from published contract awards "
              "(Contracts Finder, Find a Tender, Public Contracts Scotland). Free.")
+    needs_coordinates = True     # towns become a radius (Nominatim, cached)
     free_tier = "unlimited (open data)"
     signup_url = "https://www.contractsfinder.service.gov.uk/"
     caveat = ("Only housing-support searches return anything. Notices rarely give "
@@ -1754,8 +1814,9 @@ class ContractsRegister(RegisterProvider):
             return []
         place = query.location or ""
         if place.split(",")[0].strip().lower() in NATION_NAMES:
-            place = ""
-        return self._mod().search(locations, query.term, place)
+            return self._mod().search(locations, query.term, "")
+        return module_near(self._mod().search, locations, query.term, place,
+                           query.coordinate)
 
 
 class CompaniesHouseSicProvider(DiscoveryProvider):

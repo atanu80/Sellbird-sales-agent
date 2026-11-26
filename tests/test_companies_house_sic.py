@@ -173,7 +173,8 @@ def test_rate_limiter_holds_calls_inside_the_window():
     assert len(slept) == 1 and slept[0] == pytest.approx(10.01)
 
 
-def test_complete_answers_are_cached_and_cut_ones_are_not(tmp_path):
+def test_answers_are_cached_and_cut_ones_only_answer_smaller_asks(tmp_path, monkeypatch):
+    monkeypatch.setattr(chs, "PAGE_SIZE", 2)
     calls = []
     items = [_item(f"{n:08d}") for n in range(1, 6)]
 
@@ -187,11 +188,32 @@ def test_complete_answers_are_cached_and_cut_ones_are_not(tmp_path):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
             return await _reader(tmp_path).search(c, place="Exampletown", limit=limit)
 
-    assert len(_run(go(2))) == 2          # cut short: not cached
-    assert len(_run(go(100))) == 5        # complete: cached
+    assert len(_run(go(2))) == 2          # cut short: saved, marked partial
+    n = len(calls)
+    assert len(_run(go(2))) == 2 and len(calls) == n
+    files = sorted(p.suffix for p in tmp_path.iterdir())
+    assert files == [".json", ".partial"]
+    assert len(_run(go(100))) == 5 and len(calls) > n   # bigger ask fetches
+    assert [p.suffix for p in tmp_path.iterdir()] == [".json"]
     n = len(calls)
     assert len(_run(go(100))) == 5 and len(calls) == n
     assert len(_run(go(3))) == 3 and len(calls) == n
+
+
+def test_website_finder_reads_the_cache_it_needs(tmp_path):
+    from sellbird.collectors.website_finder import RegisterLookup
+
+    def handler(request):
+        return httpx.Response(200, json={"hits": 9, "items": [
+            _item("01234567", postcode="ex1 1aa")]})
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            await chs.find_care_companies("test-key", place="Exampletown", client=c,
+                                          limit=1, cache_dir=tmp_path / "companies_house_sic")
+    _run(go())
+    lookup = RegisterLookup(data_root=tmp_path)
+    assert lookup._companies_house()["01234567"].postcode == "EX1 1AA"
 
 
 def test_find_care_companies_drops_regulator_numbers(tmp_path):

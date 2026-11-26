@@ -54,12 +54,15 @@ import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from sellbird.collectors.cqc import Location, _website
+from sellbird.collectors import postcodes
+from sellbird.collectors.cqc import Location, _website, km_between
 
 logger = logging.getLogger(__name__)
 
 MAX_AGE_DAYS = 30
 MIN_INCOME = 100_000
+# Score 3+ = the charity names housing support itself; 2 and 1 are mixed (see score()).
+MIN_SCORE = 3
 
 CCEW_BASE = "https://ccewuksprdoneregsadata1.blob.core.windows.net/data/txt/"
 CCEW_FILES = ("charity", "charity_classification", "charity_governing_document")
@@ -454,7 +457,7 @@ REGISTERS = (("CCEW", "ccew.json", _refresh_ccew), ("CCNI", "ccni.json", _refres
 
 
 async def load_register(client, data_dir: Path, min_income: int = MIN_INCOME,
-                        min_score: int = 1) -> list[Charity]:
+                        min_score: int = MIN_SCORE) -> list[Charity]:
     """Housing-support charities from CCEW and CCNI, best match first.
 
     Each register comes from its local copy when that is fresh, else is
@@ -488,4 +491,41 @@ async def load_register(client, data_dir: Path, min_income: int = MIN_INCOME,
         raise RuntimeError("Couldn't download the charity registers: " + "; ".join(errors))
     picked = [c for c in found if c.income >= min_income and c.score >= min_score]
     picked.sort(key=lambda c: (-c.score, -c.income, c.name))
+    # The registers give a postcode, not a position: place each charity from
+    # its postcode (postcodes.io, cached in data_dir) so radius search works.
+    placed = await postcodes.place(client, picked, data_dir / "postcodes.json")
+    if placed:
+        logger.info("charities: placed %d of %d on the map", placed, len(picked))
     return picked
+
+
+def search(charities: list[Charity], place: str = "", coordinate: str = "") -> list[Charity]:
+    """The charities near a point or a place, nearest first.
+
+    ``coordinate`` is "lat,lng,radius_km" (25 km when the radius is left out)
+    and wins over ``place``; it measures from the charity's contact postcode,
+    usually its office. ``place`` matches the town, the address or the
+    postcode area ("NB1"). With neither, every charity matches, best first.
+    """
+    lat = lng = radius = None
+    if coordinate:
+        parts = (coordinate.split(",") + ["", "", ""])[:3]
+        try:
+            lat, lng = float(parts[0]), float(parts[1])
+            radius = float(parts[2]) if parts[2].strip() else 25.0
+        except ValueError:
+            lat = lng = None
+    first = (place or "").split(",")[0].strip().lower()
+    hits: list[tuple[float, int, Charity]] = []
+    for i, c in enumerate(charities):
+        if lat is not None and lng is not None:
+            if c.lat is None or c.lng is None:
+                continue
+            d = km_between(lat, lng, c.lat, c.lng)
+            if d <= radius:
+                hits.append((d, i, c))
+        elif (not first or first in c.city.lower() or first in c.address.lower()
+              or (c.postcode.lower().split(" ")[0] == first)):
+            hits.append((0.0, i, c))
+    hits.sort(key=lambda h: (h[0], h[1]))
+    return [c for _, _, c in hits]

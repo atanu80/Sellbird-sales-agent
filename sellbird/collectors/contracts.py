@@ -46,7 +46,9 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from sellbird.collectors.cqc import Location
+from sellbird.collectors import postcodes
+from sellbird.collectors.cqc import Location, km_between
+from sellbird.collectors.postcodes import geocode_postcodes, norm_postcode  # noqa: F401  (re-exported)
 
 logger = logging.getLogger(__name__)
 
@@ -764,9 +766,19 @@ async def load_register(client, data_dir: Path, *, sources=SOURCES,
     # before the window but published in it is left out.
     awards = [a for a in awards if not a.awarded or a.awarded >= since.isoformat()]
     suppliers = suppliers_from_awards(awards)
+    placed = await place_suppliers(client, suppliers, data_dir)
     _write_json(cache, [asdict(s) for s in suppliers])
-    logger.info("contracts: %d suppliers from %d awards", len(suppliers), len(awards))
+    logger.info("contracts: %d suppliers from %d awards, %d placed on the map",
+                len(suppliers), len(awards), placed)
     return suppliers
+
+
+# ── postcodes -> positions (postcodes.io, see sellbird.collectors.postcodes) ──
+
+
+async def place_suppliers(client, suppliers: list[ContractSupplier], data_dir: Path) -> int:
+    """Set lat/lng on each supplier from its postcode. Returns how many were placed."""
+    return await postcodes.place(client, suppliers, data_dir / "postcodes.json")
 
 
 def contract_facts(data_dir: Path) -> dict[str, str]:
@@ -777,12 +789,15 @@ def contract_facts(data_dir: Path) -> dict[str, str]:
     return {s.id: facts_text(s) for s in load_cache(path)}
 
 
-def search(suppliers: list[ContractSupplier], term: str = "", place: str = ""
-           ) -> list[ContractSupplier]:
-    """Suppliers whose work matches a phrase, near a place (by buyer or town).
+def search(suppliers: list[ContractSupplier], term: str = "", place: str = "",
+           coordinate: str = "") -> list[ContractSupplier]:
+    """Suppliers whose work matches a phrase, near a place, nearest first.
 
-    No coordinates: notices give a postcode, not a position. An empty term
-    matches every supplier; "floating" matches only floating support.
+    ``coordinate`` is "lat,lng,radius_km" (radius 25 km when left out) and wins
+    over the place name; it measures from the supplier's postcode, which is
+    usually its office, not every place it works. ``place`` matches the
+    supplier's town or any council that bought from it. An empty term matches
+    every supplier; "floating" matches only floating support.
     """
     low = (term or "").lower()
     wanted: set[str] = set()
@@ -791,13 +806,28 @@ def search(suppliers: list[ContractSupplier], term: str = "", place: str = ""
     elif any(w in low for w in ("supported housing", "supported accommodation",
                                 "exempt", "hostel")):
         wanted = {"supported housing"}
+    lat = lng = radius = None
+    if coordinate:
+        parts = (coordinate.split(",") + ["", "", ""])[:3]
+        try:
+            lat, lng = float(parts[0]), float(parts[1])
+            radius = float(parts[2]) if parts[2].strip() else 25.0
+        except ValueError:
+            lat = lng = None
     city = (place or "").split(",")[0].strip().lower()
-    out = []
+    hits: list[tuple[float, ContractSupplier]] = []
     for s in suppliers:
         if wanted and not wanted.intersection(s.services):
             continue
-        if city and not any(city in x.lower() for x in
-                            [s.city, s.contract_buyer, *s.contract_buyers]):
-            continue
-        out.append(s)
-    return out
+        if lat is not None and lng is not None:
+            if s.lat is None or s.lng is None:
+                continue
+            d = km_between(lat, lng, s.lat, s.lng)
+            if d > radius:
+                continue
+            hits.append((d, s))
+        elif not city or any(city in x.lower() for x in
+                             [s.city, s.contract_buyer, *s.contract_buyers]):
+            hits.append((0.0, s))
+    hits.sort(key=lambda h: h[0])
+    return [s for _, s in hits]

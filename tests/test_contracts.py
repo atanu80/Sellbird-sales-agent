@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from sellbird.collectors import contracts as C
+from sellbird.collectors import postcodes as P
 from sellbird.collectors.cqc import Location
 
 TODAY = date(2026, 11, 19)
@@ -153,8 +154,21 @@ def handler_factory(calls):
             return httpx.Response(200, json={"releases": []})
         if url.startswith(C.S2W_API):
             return httpx.Response(500, text="server error")
+        if url == P.BULK:
+            asked = json.loads(request.content)["postcodes"]
+            return httpx.Response(200, json={"status": 200, "result": [
+                {"query": pc, "result": BULK_POSITIONS.get(pc)} for pc in asked]})
+        if url == P.TERMINATED.format(pc="WF39ZZ"):
+            return httpx.Response(200, json={"result": {"latitude": 53.5, "longitude": -1.5}})
+        if url == P.OUTCODE.format(oc="GX1"):
+            return httpx.Response(200, json={"result": {"latitude": 55.9, "longitude": -4.3}})
         return httpx.Response(404)
     return handler
+
+
+# Invented postcodes and positions. NB1 2XY is current, WF3 9ZZ was retired,
+# GX1 1AA is unknown and gets its district's centre.
+BULK_POSITIONS = {"NB1 2XY": {"latitude": 53.0, "longitude": -1.0}}
 
 
 async def _load(tmp_path, calls=None, **kw):
@@ -316,6 +330,7 @@ async def test_months_and_notices_are_cached(tmp_path):
     assert not any("get_published_notice" in u for u in calls)
     assert not any(u.startswith(C.PCS_API) and "dateFrom=10-2026" in u for u in calls)
     assert not any("updatedFrom=2026-10" in u for u in calls)
+    assert not any("postcodes.io" in u for u in calls)
 
 
 @pytest.mark.asyncio
@@ -392,3 +407,69 @@ async def test_scotland_switches_client_after_a_certificate_failure(tmp_path, mo
     assert len(made) == 1                     # made once, reused for every month
     assert [a.supplier for a in awards] == ["Thistle Example Housing Association"]
     assert made[0].is_closed
+
+
+# ── positions ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_suppliers_are_placed_from_their_postcodes(tmp_path):
+    suppliers = await _load(tmp_path)
+    by_name = {s.name: s for s in suppliers}
+    assert (by_name["Northbrook Housing Trust Limited"].lat,
+            by_name["Northbrook Housing Trust Limited"].lng) == (53.0, -1.0)
+    assert by_name["Riverside Steps CIC"].lat == 53.5             # retired postcode
+    assert by_name["Thistle Example Housing Association"].lat == 55.9   # district centre
+    assert by_name["Mr Alan Example t/a Example Tenancy Help"].lat is None  # no postcode
+    cached = json.loads((tmp_path / "postcodes.json").read_text())
+    assert cached["GX1 1AA"]["how"] == "district"
+    # Positions survive the saved copy.
+    assert C.load_cache(tmp_path / "suppliers.json")[0].lat is not None
+
+
+@pytest.mark.asyncio
+async def test_geocode_batches_caches_and_retries_misses_later(tmp_path, monkeypatch):
+    posts: list[int] = []
+
+    def handler(request):
+        if request.method == "POST":
+            asked = json.loads(request.content)["postcodes"]
+            posts.append(len(asked))
+            return httpx.Response(200, json={"result": [
+                {"query": pc, "result": None if pc.startswith("ZZ")
+                 else {"latitude": 51.0, "longitude": 0.1}} for pc in asked]})
+        return httpx.Response(404)
+    codes = [f"AB{i % 10} {i % 9}CD" for i in range(150)] + ["zz99zz", "", "nonsense"]
+    cache = tmp_path / "pc.json"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        got = await C.geocode_postcodes(c, codes, cache)
+        assert "ZZ9 9ZZ" not in got and len(got) == len({p for p in codes[:150]})
+        assert max(posts) <= P.BATCH
+        posts.clear()
+        await C.geocode_postcodes(c, codes, cache)
+        assert posts == []                          # all answered from the cache
+        monkeypatch.setattr(P, "MISS_RETRY_DAYS", 0)
+        await C.geocode_postcodes(c, codes, cache)
+        assert posts == [1]                         # only the miss is asked again
+
+
+@pytest.mark.asyncio
+async def test_geocoding_failure_never_breaks_the_register(tmp_path):
+    def handler(request):
+        if "postcodes.io" in str(request.url):
+            return httpx.Response(503)
+        return handler_factory([])(request)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        suppliers = await C.load_register(c, tmp_path, today=TODAY, fts_months_per_run=2)
+    assert suppliers and all(s.lat is None for s in suppliers)
+
+
+@pytest.mark.asyncio
+async def test_radius_search_nearest_first(tmp_path):
+    suppliers = await _load(tmp_path)
+    near = C.search(suppliers, "", coordinate="53.1,-1.1,60")
+    assert [s.name for s in near] == ["Northbrook Housing Trust Limited",
+                                      "Riverside Steps CIC"]
+    assert C.search(suppliers, "floating support", coordinate="53.1,-1.1,60")[0].name ==         "Northbrook Housing Trust Limited"
+    assert [s.name for s in C.search(suppliers, "", coordinate="55.9,-4.3")] == [
+        "Thistle Example Housing Association"]          # default 25 km

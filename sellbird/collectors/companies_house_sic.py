@@ -12,7 +12,8 @@ This reads the public data API's advanced company search
 for active companies with the care SIC codes, optionally near a place, and
 pages through the answer while staying under the API's limit of 600
 requests per 5 minutes. Each answer is kept for ``CACHE_DAYS`` in
-``data/companies_house_sic/`` so a rerun asks nothing.
+``data/companies_house_sic/`` so a rerun asks nothing; the website finder
+reads each company's registered office from there too.
 
 What it can't tell you:
 
@@ -214,17 +215,24 @@ class CompaniesHouseSic:
         key = json.dumps([sorted(codes), place.lower()])
         return self.cache_dir / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".json")
 
-    def _read_cache(self, path: Path | None) -> list[Location] | None:
+    def _read_cache(self, path: Path | None) -> tuple[list[Location], bool] | None:
+        """(locations, complete) from the cache, or None when absent or stale.
+
+        The file stays a plain list of Locations (the website finder reads
+        it); an answer ``limit`` cut short has a ``.partial`` file beside it.
+        """
         if path is None or not path.exists():
             return None
         if time.time() - path.stat().st_mtime > CACHE_DAYS * 86400:
             return None
         try:
-            return [Location(**x) for x in json.loads(path.read_text(encoding="utf-8"))]
+            items = [Location(**x) for x in json.loads(path.read_text(encoding="utf-8"))]
         except (OSError, ValueError, TypeError):
             return None
+        return items, not path.with_suffix(".partial").exists()
 
-    def _write_cache(self, path: Path | None, locations: list[Location]) -> None:
+    def _write_cache(self, path: Path | None, locations: list[Location],
+                     complete: bool = True) -> None:
         if path is None:
             return
         try:
@@ -232,6 +240,11 @@ class CompaniesHouseSic:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps([asdict(x) for x in locations]), encoding="utf-8")
             tmp.replace(path)
+            marker = path.with_suffix(".partial")
+            if complete:
+                marker.unlink(missing_ok=True)
+            else:
+                marker.write_text("", encoding="utf-8")
         except OSError as e:
             logger.debug(f"companies_house_sic: cache not saved: {e}")
 
@@ -283,16 +296,19 @@ class CompaniesHouseSic:
         cache = self._cache_file(codes, where)
         cached = self._read_cache(cache)
         if cached is not None:
-            return cached[:limit] if limit else cached
+            items, was_complete = cached
+            # A list cut short by an earlier ``limit`` still answers a smaller ask.
+            if was_complete or (limit and len(items) >= limit):
+                return items[:limit] if limit else items
 
         if client is None:
             async with httpx.AsyncClient() as own:
                 found, complete = await self._search_all(own, codes, where, limit)
         else:
             found, complete = await self._search_all(client, codes, where, limit)
-        if complete:
-            # A list cut short by ``limit`` would be wrong for a bigger ask.
-            self._write_cache(cache, found)
+        # Saved even when ``limit`` cut it short: the website finder reads
+        # postcodes from here. It is marked so a bigger ask fetches again.
+        self._write_cache(cache, found, complete)
         return found[:limit] if limit else found
 
     async def _search_all(self, client, codes, where,

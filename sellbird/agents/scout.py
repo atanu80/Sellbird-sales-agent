@@ -2131,18 +2131,39 @@ Respond ONLY with the JSON array."""
             return []
         return []
 
+    # Places that mean the UK, matched as whole words in icp.geography.
+    _UK_PLACES = re.compile(
+        r"\b(uk|u\.k\.|united kingdom|great britain|britain|england|scotland|"
+        r"wales|northern ireland|gb)\b", re.I)
+
+    def _targets_uk(self) -> bool:
+        """True when the ICP's places are in the UK (or prospect_country is GB)."""
+        geo = " ; ".join(getattr(getattr(self.config, "icp", None), "geography", None) or [])
+        if self._UK_PLACES.search(geo):
+            return True
+        comp = getattr(self.config, "compliance", None)
+        country = getattr(getattr(comp, "precleared", None), "prospect_country", "") or ""
+        return country.upper() == "GB"
+
+    def _domain_tlds(self) -> tuple[str, ...]:
+        """Endings _guess_domain tries, most likely first for the ICP."""
+        if self._targets_uk():
+            return (".co.uk", ".org.uk", ".uk", ".com")
+        return (".com", ".io", ".co", ".co.uk")
+
     async def _guess_domain(self, company_name: str) -> str:
         """Guess a company's domain from its name and confirm it resolves."""
         name = company_name.lower().strip()
-        for suffix in [" inc", " llc", " ltd", " corp", " co", " group",
-                       " incorporated", " limited", " company"]:
+        for suffix in [" inc", " llc", " ltd", " ltd.", " corp", " co", " group",
+                       " incorporated", " limited", " company", " llp", " plc",
+                       " cic", " c.i.c."]:
             if name.endswith(suffix):
                 name = name[: -len(suffix)]
         name = re.sub(r"[^a-z0-9]", "", name)
         if not name:
             return ""
 
-        for tld in (".com", ".io", ".co"):
+        for tld in self._domain_tlds():
             domain = f"{name}{tld}"
             resp = await self._fetch(
                 f"https://{domain}", method="HEAD", timeout=6, retries=1

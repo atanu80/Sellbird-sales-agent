@@ -7,6 +7,7 @@ CCNI: one CSV), not copied.
 
 import csv
 import io
+import json
 import os
 import time
 import zipfile
@@ -15,6 +16,22 @@ import httpx
 import pytest
 
 from sellbird.collectors import charities as C
+from sellbird.collectors import postcodes as P
+
+# Invented positions for the fixtures' postcodes; the rest stay unplaced.
+POSITIONS = {"EX1 1AA": (50.7, -3.5), "BT1 1AA": (54.6, -5.9)}
+
+
+def fake_postcodes_io(request, positions):
+    """postcodes.io's bulk lookup, answering from ``positions``; every other
+    postcodes.io address is a 404 (unknown postcode, district)."""
+    if request.method == "POST" and str(request.url) == P.BULK:
+        asked = json.loads(request.content)["postcodes"]
+        return httpx.Response(200, json={"status": 200, "result": [
+            {"query": pc, "result": ({"latitude": positions[pc][0],
+                                      "longitude": positions[pc][1]}
+                                     if pc in positions else None)} for pc in asked]})
+    return httpx.Response(404)
 
 # ── fixtures ─────────────────────────────────────────────────────────────
 
@@ -169,6 +186,8 @@ def mock_client(tmp_path, calls, ccni_body=None, fail=()):
         for name in fail:
             if name in url:
                 return httpx.Response(503)
+        if "postcodes.io" in url:
+            return fake_postcodes_io(request, POSITIONS)
         if "charitycommissionni" in url:
             return httpx.Response(200, content=body, headers={"content-type": "text/csv"})
         for name, content in files.items():
@@ -224,7 +243,7 @@ async def test_load_register_reads_both_registers(tmp_path):
     calls = []
     data_dir = tmp_path / "data"
     async with mock_client(tmp_path, calls) as client:
-        found = await C.load_register(client, data_dir)
+        found = await C.load_register(client, data_dir, min_score=1)
     ids = [c.id for c in found]
     # best first: strong phrases, then housing+support, then housing-only
     assert ids == ["ccew-1000001", "ccni-100001", "ccew-1000002",
@@ -248,7 +267,8 @@ async def test_load_register_reads_both_registers(tmp_path):
     assert ni.company_number == "" and "regId=100001" in ni.url
     assert "tenancy sustainment" in ni.match_reason
     # downloads are deleted once read; only the small JSON copies stay
-    assert sorted(p.name for p in data_dir.iterdir()) == ["ccew.json", "ccni.json"]
+    assert sorted(p.name for p in data_dir.iterdir()) == ["ccew.json", "ccni.json",
+                                                         "postcodes.json"]
 
 
 @pytest.mark.asyncio
@@ -260,10 +280,13 @@ async def test_min_income_and_min_score(tmp_path):
     # the second call reads the fresh local copies, with no downloads
     calls.clear()
     async with mock_client(tmp_path, calls) as client:
-        strong = await C.load_register(client, tmp_path / "d", min_score=3)
+        strong = await C.load_register(client, tmp_path / "d")  # default: score 3+
+        wide = await C.load_register(client, tmp_path / "d", min_score=1)
         big = await C.load_register(client, tmp_path / "d", min_income=1_000_000)
     assert calls == []
+    assert C.MIN_SCORE == 3
     assert {c.id for c in strong} == {"ccew-1000001", "ccni-100001"}
+    assert {"ccew-1000002", "ccew-1000003"} <= {c.id for c in wide}
     assert [c.id for c in big] == ["ccew-1000001"]
 
 
@@ -301,3 +324,20 @@ async def test_no_register_and_no_copy_raises(tmp_path):
     async with mock_client(tmp_path, [], fail=("blob.core", "charitycommissionni")) as client:
         with pytest.raises(RuntimeError, match="charity registers"):
             await C.load_register(client, tmp_path / "data")
+
+
+# ── positions ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_charities_are_placed_and_found_by_radius(tmp_path):
+    async with mock_client(tmp_path, []) as client:
+        found = await C.load_register(client, tmp_path / "d", min_score=1)
+    by_id = {c.id: c for c in found}
+    assert (by_id["ccew-1000001"].lat, by_id["ccew-1000001"].lng) == (50.7, -3.5)
+    assert (by_id["ccni-100001"].lat, by_id["ccni-100001"].lng) == (54.6, -5.9)
+    assert [c.id for c in C.search(found, coordinate="54.6,-5.8,20")] == ["ccni-100001"]
+    assert C.search(found, coordinate="40.0,0.0,20") == []
+    # Place names still work, and with nothing given every charity matches.
+    assert [c.id for c in C.search(found, "Exampletown")] == ["ccni-100001"]
+    assert [c.id for c in C.search(found)] == [c.id for c in found]
