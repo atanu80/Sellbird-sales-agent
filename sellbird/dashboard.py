@@ -3337,7 +3337,7 @@ async def get_conversations(awaiting: bool = False):
     emails: dict[str, list] = {}
     if pids:
         for e in await query_db(
-                "SELECT prospect_id, campaign_id, step, subject, body, sent_at FROM outbox "
+                "SELECT prospect_id, campaign_id, step, subject, body, sent_at, mailbox_id FROM outbox "
                 f"WHERE kind = 'sequence' AND status = 'sent' AND prospect_id IN ({_in(pids)}) "
                 "ORDER BY sent_at", tuple(pids)):
             emails.setdefault(e.pop("prospect_id"), []).append(e)
@@ -3346,6 +3346,7 @@ async def get_conversations(awaiting: bool = False):
         "SELECT id, conversation_id, subject, body, send_at FROM outbox "
         f"WHERE kind = 'reply' AND status = 'pending_review' AND conversation_id IN ({_in(cids)}) "
         "ORDER BY created_at", tuple(cids)) if cids else [])}
+    inboxes = await _inbox_addresses()
     for row in rows:
         try:
             row["thread"] = json.loads(row.get("thread_json", "[]"))
@@ -3353,16 +3354,44 @@ async def get_conversations(awaiting: bool = False):
             row["thread"] = []
         # A prospect in two campaigns: show the sequence this reply answers.
         camp = row.get("campaign_id") or ""
-        row["emails"] = [{k: v for k, v in e.items() if k != "campaign_id"}
+        row["emails"] = [_with_inbox(e, inboxes, "campaign_id")
                          for e in emails.get(row.get("prospect_id"), [])
                          if not camp or e.get("campaign_id") == camp]
+        # The inbox the thread lives in: the one the reply came to. A row
+        # that names no inbox (older ones) takes the inbox its last cold
+        # email left from, since that is where the reply went.
+        box = row.get("mailbox_id") or ""
+        if not box:
+            box = next((e.get("mailbox_id") for e in reversed(emails.get(row.get("prospect_id"), []))
+                        if (not camp or e.get("campaign_id") == camp) and e.get("mailbox_id")), "")
+        row["inbox"] = inboxes.get(box, "")
         row["draft"] = drafts.get(row["id"])
     if awaiting:
-        rows += await _awaiting_reply()
+        rows += await _awaiting_reply(inboxes)
     return rows
 
 
-async def _awaiting_reply() -> list[dict]:
+async def _inbox_addresses() -> dict[str, str]:
+    """mailbox_id -> the address it sends from. '' is the main mailbox (the
+    persona's address). An inbox removed since keeps no address."""
+    out = {r["id"]: r["address"] for r in await query_db("SELECT id, address FROM mailboxes")}
+    try:
+        from sellbird.config import load_config
+        from sellbird.integrations.mail_provider import identity_from_config
+        out[""] = identity_from_config(load_config()).address
+    except Exception:
+        out[""] = ""
+    return out
+
+
+def _with_inbox(email: dict, inboxes: dict[str, str], *drop: str) -> dict:
+    """A sent email for the thread view, with the address it left from."""
+    out = {k: v for k, v in email.items() if k not in drop and k != "mailbox_id"}
+    out["inbox"] = inboxes.get(email.get("mailbox_id") or "", "")
+    return out
+
+
+async def _awaiting_reply(inboxes: dict[str, str] | None = None) -> list[dict]:
     """Prospects Sellbird emailed who haven't replied yet, shaped like a
     conversation so the tab can show every sent email, not only the ones
     that got an answer. Read-only: no conversation row is created, and the
@@ -3372,7 +3401,7 @@ async def _awaiting_reply() -> list[dict]:
     # one past the tab's latest 100), a bounced address, or who's otherwise done
     # isn't. Bounded because this runs on every load of the tab.
     sent = await query_db(
-        "SELECT o.prospect_id, o.step, o.subject, o.body, o.sent_at, "
+        "SELECT o.prospect_id, o.step, o.subject, o.body, o.sent_at, o.mailbox_id, "
         "p.first_name, p.last_name, p.email AS prospect_email, p.company, "
         "p.status AS prospect_status FROM outbox o "
         "JOIN prospects p ON p.id = o.prospect_id "
@@ -3382,6 +3411,8 @@ async def _awaiting_reply() -> list[dict]:
         "AND NOT EXISTS (SELECT 1 FROM conversations c JOIN prospects q ON q.id = c.prospect_id "
         "WHERE q.id = p.id OR (q.company_id = p.company_id AND COALESCE(p.company_id, '') != '')) "
         "ORDER BY o.sent_at DESC LIMIT 2000")
+    if inboxes is None:
+        inboxes = await _inbox_addresses()
     for e in reversed(sent):
         pid = e["prospect_id"]
         row = waiting.setdefault(pid, {
@@ -3392,8 +3423,11 @@ async def _awaiting_reply() -> list[dict]:
             "prospect_email": e.get("prospect_email") or "", "company": e.get("company") or "",
             "prospect_status": e.get("prospect_status") or "",
         })
-        row["emails"].append({"step": e["step"], "subject": e["subject"],
-                              "body": e["body"], "sent_at": e["sent_at"]})
+        row["emails"].append(_with_inbox(
+            {"step": e["step"], "subject": e["subject"], "body": e["body"],
+             "sent_at": e["sent_at"], "mailbox_id": e.get("mailbox_id")}, inboxes))
+        # The latest email's inbox: where a reply will land.
+        row["inbox"] = row["emails"][-1]["inbox"]
         row["created_at"] = row.get("created_at") or e["sent_at"]
         row["updated_at"] = e["sent_at"]
     return sorted(waiting.values(), key=lambda r: r.get("updated_at") or "", reverse=True)

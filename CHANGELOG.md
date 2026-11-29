@@ -7,6 +7,10 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+- **Replies show which of your inboxes they're in.** With several inboxes, each
+  conversation (and each awaiting-reply card) names the inbox its cold email left
+  from, and an email that left from a different inbox says so in the thread.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already
