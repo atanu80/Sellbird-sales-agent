@@ -223,3 +223,65 @@ def test_an_escalation_from_someone_who_opted_out_cant_be_handed_back():
     html = _render_actions({"id": "c2", "status": "needs_human", "prospect_status": "replied",
                             "prospect_id": "p2", "prospect_email": "b@x.test"})
     assert "Hand back to Sellbird" in html and "Why opted out?" not in html
+
+
+# ── Which of your inboxes a thread is in ──
+
+def _two_inboxes(client, monkeypatch):
+    """A main mailbox and one extra inbox. Iris's emails left from the extra one."""
+    import sellbird.dashboard as dash
+
+    async def main_and_extra():
+        return {"": "main@sender.example", "mb1": "second@sender.example"}
+
+    monkeypatch.setattr(dash, "_inbox_addresses", main_and_extra)
+    _seed(client.db_path)
+    _sql(client.db_path, "UPDATE outbox SET mailbox_id = 'mb1' WHERE id IN ('o1', 'o2')")
+
+
+def test_a_conversation_names_the_inbox_it_is_in(client, monkeypatch):
+    _two_inboxes(client, monkeypatch)
+    _sql(client.db_path, "UPDATE conversations SET mailbox_id = 'mb1' WHERE id = 'c1'")
+    [convo] = client.get("/api/conversations").json()
+    assert convo["inbox"] == "second@sender.example"
+    assert [e["inbox"] for e in convo["emails"]] == ["second@sender.example"] * 2
+    assert all("mailbox_id" not in e for e in convo["emails"])
+
+
+def test_an_older_conversation_takes_the_inbox_its_last_email_left_from(client, monkeypatch):
+    _two_inboxes(client, monkeypatch)   # c1 names no inbox
+    [convo] = client.get("/api/conversations").json()
+    assert convo["inbox"] == "second@sender.example"
+
+
+def test_the_main_mailbox_is_named_too(client, monkeypatch):
+    _two_inboxes(client, monkeypatch)
+    _sql(client.db_path, "UPDATE outbox SET mailbox_id = '' WHERE id IN ('o1', 'o2')")
+    [convo] = client.get("/api/conversations").json()
+    assert convo["inbox"] == "main@sender.example"
+    assert {e["inbox"] for e in convo["emails"]} == {"main@sender.example"}
+
+
+def test_an_awaiting_card_names_the_inbox_its_emails_left_from(client, monkeypatch):
+    _two_inboxes(client, monkeypatch)
+    _sql(client.db_path, "UPDATE outbox SET mailbox_id = 'mb1' WHERE id = 'o6'")
+    ben = next(r for r in client.get("/api/conversations?awaiting=1").json() if r["id"] == "awaiting-p2")
+    assert ben["inbox"] == "second@sender.example"
+    assert [e["inbox"] for e in ben["emails"]] == ["second@sender.example"]
+
+
+def test_a_removed_inbox_names_nothing(client, monkeypatch):
+    _two_inboxes(client, monkeypatch)
+    _sql(client.db_path, "UPDATE conversations SET mailbox_id = 'gone' WHERE id = 'c1'")
+    [convo] = client.get("/api/conversations").json()
+    assert convo["inbox"] == ""
+
+
+def test_inbox_addresses_reads_connected_inboxes(client):
+    import sellbird.dashboard as dash
+
+    asyncio.run(StateManager(str(client.db_path)).init_db())
+    _sql(client.db_path, "INSERT INTO mailboxes (id, address, provider, connection) "
+                         "VALUES ('mb1', 'second@sender.example', 'smtp', 'smtp')")
+    addresses = asyncio.run(dash._inbox_addresses())
+    assert addresses["mb1"] == "second@sender.example" and "" in addresses

@@ -988,6 +988,7 @@ select.form-input { padding-right: 8px; }
 .te-head b { color: var(--text); font-weight: 600; }
 .te-head span:not(.te-when) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .te-when { margin-left: auto; color: var(--text-3); white-space: nowrap; }
+.te-from { color: var(--text-3); }
 .te-body { padding: 10px 14px; font-size: var(--fs-ui); line-height: 1.55; white-space: pre-wrap; color: var(--text-2); }
 .thread-draft {
   align-self: flex-end; width: min(78%, 64ch); padding: 10px 14px 12px; border-radius: 14px;

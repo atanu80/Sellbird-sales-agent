@@ -3178,6 +3178,8 @@ function convoCard(c) {
     if (it.email) {
       return '<div class="thread-email"><div class="te-head">' + icon('campaigns') +
         '<b>Email ' + escHtml(String(it.email.step)) + '</b><span>' + escHtml(it.email.subject) + '</span>' +
+        // The thread's inbox is in the card head; name an email's only when it differs.
+        (it.email.inbox && it.email.inbox !== c.inbox ? '<span class="te-from">from ' + escHtml(it.email.inbox) + '</span>' : '') +
         '<span class="te-when">' + relTime(it.email.sent_at) + '</span></div>' +
         '<div class="te-body">' + escHtml(it.email.body) + '</div></div>';
     }
@@ -3196,7 +3198,9 @@ function convoCard(c) {
   return '<div class="convo-card"><div class="convo-head' + (c.prospect_id ? ' rowlink' : '') + '">' +
     '<span class="avatar">' + initials(c.first_name, c.last_name) + '</span>' +
     '<div><h3>' + personLink(c.prospect_id, escHtml(name)) + '</h3><div class="sub">' +
-      escHtml([c.company, c.prospect_email].filter(Boolean).join(' · ')) + ' · ' + relTime(c.updated_at) + '</div></div>' +
+      escHtml([c.company, c.prospect_email].filter(Boolean).join(' · ')) + ' · ' + relTime(c.updated_at) + '</div>' +
+      // Which of your inboxes this thread is in: the one that sent the first email.
+      (c.inbox ? '<div class="sub convo-inbox">Your inbox: ' + escHtml(c.inbox) + '</div>' : '') + '</div></div>' +
     // An escalation's intent badge says the same as its status: show one.
     '<div class="tags">' + (c.intent && !(c.status === 'needs_human' && c.intent === 'escalate') ? badge(c.intent) : '') +
       stage + badge(c.status) + '</div></div>' +
