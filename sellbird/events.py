@@ -7,6 +7,10 @@ Four things happen to a person that another tool may want to know about:
 - ``meeting.booked``   a meeting was booked with someone
 - ``stage.changed``    someone moved to another stage
 
+and one more is sent only to an endpoint that names it in ``events``:
+
+- ``mention.found``    a brand-mentions check found a new post (sellbird.mentions)
+
 Every one is written to the ``events`` table the moment it happens, in the
 same write as the change itself, so an event can't be lost between the change
 and the announcement. Delivery is a separate step (``deliver_pending``): each
@@ -42,7 +46,10 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger("sellbird.events")
 
-EVENT_TYPES = ("lead.created", "reply.received", "meeting.booked", "stage.changed")
+EVENT_TYPES = ("lead.created", "reply.received", "meeting.booked", "stage.changed", "mention.found")
+# What an endpoint with no ``events`` list hears. An event added later is left
+# out of it, so an existing listener never starts receiving something new.
+DEFAULT_EVENTS = ("lead.created", "reply.received", "meeting.booked", "stage.changed")
 TEST_EVENT = "test.ping"
 API_VERSION = "2026-11-22"
 SIGNATURE_HEADER = "Sellbird-Signature"
@@ -116,8 +123,8 @@ def endpoint_problem(endpoint) -> str:
 
 
 def wants(endpoint, event_type: str) -> bool:
-    chosen = getattr(endpoint, "events", None) or []
-    return event_type == TEST_EVENT or not chosen or event_type in chosen
+    chosen = getattr(endpoint, "events", None) or DEFAULT_EVENTS
+    return event_type == TEST_EVENT or event_type in chosen
 
 
 def endpoints_of(config) -> list:
@@ -132,7 +139,7 @@ def describe_endpoints(config) -> list[dict]:
         parsed = urlparse(url)
         out.append({
             "key": endpoint_key(url), "host": parsed.hostname or url, "url": url,
-            "events": list(ep.events or EVENT_TYPES), "secret_env": ep.secret_env,
+            "events": list(ep.events or DEFAULT_EVENTS), "secret_env": ep.secret_env,
             "problem": endpoint_problem(ep),
         })
     return out
@@ -201,7 +208,11 @@ async def deliver_pending(config, state, *, client=None, limit: int = BATCH) -> 
             url = str(ep.url).strip()
             key = endpoint_key(url)
             since = await state.webhook_first_seen(key)
-            for event in await state.events_due_for(key, since=since, limit=limit):
+            # Events this endpoint didn't ask for are marked in one write, so
+            # a burst of them (a mentions check) never holds up the ones it wants.
+            chosen = tuple(getattr(ep, "events", None) or DEFAULT_EVENTS)
+            await state.skip_unwanted_events(key, chosen, since=since)
+            for event in await state.events_due_for(key, since=since, limit=limit, types=chosen):
                 if not wants(ep, event["type"]):
                     await state.record_delivery(event["id"], key, status="skipped", attempts=0)
                     continue

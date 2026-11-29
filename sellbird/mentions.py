@@ -293,7 +293,12 @@ async def check(state, config, *, env=None, allow_paid: bool = True, client=None
     """Search every source that is on for every term being watched, and keep
     what is new. Returns counts: ``found`` (new mentions), ``searches``,
     ``by_source``, and ``problems`` (one plain line per source that failed).
-    ``allow_paid`` false leaves out a source that spends credits."""
+    ``allow_paid`` false leaves out a source that spends credits.
+
+    Each new mention also writes a ``mention.found`` event (sellbird.events),
+    except during a term's first check: that one reaches back
+    ``lookback_days``, so what it finds is kept quietly instead of arriving
+    at a listener as a burst of old posts."""
     settings = getattr(config, "mentions", None)
     watches = await state.get_mention_watches(active_only=True)
     report = {"found": 0, "searches": 0, "by_source": {}, "problems": [], "skipped": [], "watching": len(watches)}
@@ -303,6 +308,7 @@ async def check(state, config, *, env=None, allow_paid: bool = True, client=None
     await state.set_setting(LAST_CHECK_KEY, datetime.now(timezone.utc).replace(tzinfo=None).isoformat())
     own = client is None
     client = client or httpx.AsyncClient(timeout=TIMEOUT, headers={"User-Agent": USER_AGENT}, follow_redirects=False)
+    searched = set()   # terms at least one source searched in this check
     try:
         for key in settings.sources:
             if key not in _FETCHERS:
@@ -326,6 +332,7 @@ async def check(state, config, *, env=None, allow_paid: bool = True, client=None
                 try:
                     rows = await _FETCHERS[key](client, watch["term"], since, settings.max_per_search, env)
                     report["searches"] += 1
+                    searched.add(watch["id"])
                 except Exception as e:
                     reason = f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) \
                         else (_text(str(e), 120) or type(e).__name__)
@@ -339,13 +346,15 @@ async def check(state, config, *, env=None, allow_paid: bool = True, client=None
                     added = await state.add_mention(
                         watch_id=watch["id"], term=watch["term"], watch_kind=watch["kind"], source=key,
                         url=url, title=title, body=body, author=str(row.get("author") or ""),
-                        posted_at=str(row.get("posted_at") or ""), hint=hint_for(f"{title} {body}"))
+                        posted_at=str(row.get("posted_at") or ""), hint=hint_for(f"{title} {body}"),
+                        announce=bool(watch.get("checked_at")), source_label=SOURCES[key]["label"])
                     if added:
                         report["found"] += 1
                         report["by_source"][key] = report["by_source"].get(key, 0) + 1
     finally:
         if own:
             await client.aclose()
+        await state.mark_mention_watches_checked(searched)
     await state.set_setting(LAST_REPORT_KEY, "; ".join(report["problems"])[:500])
     await state.log_action("mentions_checked", "mentions", {
         "found": report["found"], "searches": report["searches"], "problems": len(report["problems"])})

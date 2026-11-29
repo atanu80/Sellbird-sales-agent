@@ -125,6 +125,65 @@ async def test_one_failing_source_does_not_stop_the_others(state):
     assert "Hacker News" in await state.get_setting(mentions.LAST_REPORT_KEY)
 
 
+def _hn_posts(per_call):
+    """Hacker News answering each search with the next batch of post ids."""
+    batches = iter(per_call)
+
+    def handler(request):
+        return httpx.Response(200, json={"hits": [
+            {"objectID": str(i), "title": "Anyone recommend Example Roofing?", "author": "kestrel_9",
+             "story_text": "Looking for a roofer.", "created_at": NOW.isoformat()} for i in next(batches)]})
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def _mention_events(state):
+    return [e for e in await state.get_events() if e["type"] == "mention.found"]
+
+
+@pytest.mark.asyncio
+async def test_a_terms_first_check_is_kept_quietly_and_later_finds_are_announced(state):
+    await mentions.add_watch(state, "Example Roofing")
+    cfg = _cfg(sources=["hackernews"])
+    web = _hn_posts([[201, 202, 203], [203, 204]])
+    first = await mentions.check(state, cfg, env={}, client=web, pause=_nothing)
+    assert first["found"] == 3 and await _mention_events(state) == []    # the backlog: kept, not sent
+    assert (await state.get_mention_watches())[0]["checked_at"]
+    later = await mentions.check(state, cfg, env={}, client=web, pause=_nothing)
+    assert later["found"] == 1                                           # 203 was already kept
+    [event] = await _mention_events(state)
+    assert event["data"]["mention"]["url"] == "https://news.ycombinator.com/item?id=204"
+    assert event["data"]["mention"]["source"] == "hackernews"
+    assert event["data"]["mention"]["source_label"] == "Hacker News"
+    assert event["data"]["mention"]["hint"] == "question" and event["data"]["mention"]["author"] == "kestrel_9"
+    assert event["data"]["watch"] == {"id": (await state.get_mention_watches())[0]["id"],
+                                      "term": "Example Roofing", "kind": "brand"}
+    assert "person" not in event["data"]
+    mention = await state.get_mention(event["data"]["mention"]["id"])
+    assert mention["url"] == event["data"]["mention"]["url"]
+
+
+@pytest.mark.asyncio
+async def test_a_term_no_source_could_search_still_has_its_first_check_ahead(state):
+    await mentions.add_watch(state, "Example Roofing")
+    down = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    await mentions.check(state, _cfg(sources=["hackernews"]), env={}, client=down, pause=_nothing)
+    assert (await state.get_mention_watches())[0]["checked_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_terms_searched_before_the_upgrade_are_not_quieted_by_it(state):
+    import sqlite3
+    from contextlib import closing
+    from sellbird.state import MIGRATIONS
+    await mentions.add_watch(state, "Example Roofing")
+    await state.set_setting(mentions.LAST_CHECK_KEY, "2999-01-01T00:00:00")   # a check ran after it was added
+    with closing(sqlite3.connect(state.db_path)) as conn, conn:              # back to the version before
+        conn.execute("ALTER TABLE mention_watches DROP COLUMN checked_at")
+        conn.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 1}")
+    await state.init_db()
+    assert (await state.get_mention_watches())[0]["checked_at"]
+
+
 @pytest.mark.asyncio
 async def test_the_engine_checks_only_when_due_and_only_when_something_is_watched(state):
     cfg = _cfg(sources=[], check_every_hours=6)

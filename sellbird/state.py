@@ -679,6 +679,16 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+    # ── v24: a term's first check ──
+    # checked_at is set once a term has been searched. A term's first check
+    # reaches back days, so what it finds is kept but not sent as a
+    # mention.found event. Terms already searched before this version count
+    # as checked, so upgrading doesn't quiet them.
+    """
+    ALTER TABLE mention_watches ADD COLUMN checked_at TIMESTAMP;
+    UPDATE mention_watches SET checked_at = created_at
+      WHERE created_at <= (SELECT value FROM settings WHERE key = 'mentions_last_check');
+    """,
 ]
 
 # The deal on a person (set_deal) and the agent's request log.
@@ -1234,17 +1244,37 @@ class StateManager:
 
     async def add_mention(self, *, watch_id: str, term: str, watch_kind: str, source: str, url: str,
                           title: str = "", body: str = "", author: str = "", posted_at: str = "",
-                          hint: str = "") -> str | None:
-        """Record one mention. None when that address was already recorded."""
+                          hint: str = "", announce: bool = False, source_label: str = "") -> str | None:
+        """Record one mention. None when that address was already recorded.
+        ``announce`` also writes a ``mention.found`` event, in the same write."""
         mention_id = _new_id()
+        found_at = _utcnow().isoformat()
         async with self._connect() as db:
             cursor = await db.execute(
                 "INSERT OR IGNORE INTO mentions (id, watch_id, term, watch_kind, source, url, title, body, "
                 "author, posted_at, hint, found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (mention_id, watch_id, term, watch_kind, source, url, title, body, author, posted_at, hint,
-                 _utcnow().isoformat()))
+                 found_at))
+            added = cursor.rowcount == 1
+            if added and announce:
+                await self._insert_event(db, "mention.found", {
+                    "mention": {"id": mention_id, "url": url, "title": title, "text": body, "author": author,
+                                "posted_at": posted_at, "source": source, "source_label": source_label or source,
+                                "hint": hint, "found_at": found_at},
+                    "watch": {"id": watch_id, "term": term, "kind": watch_kind}})
             await db.commit()
-            return mention_id if cursor.rowcount == 1 else None
+            return mention_id if added else None
+
+    async def mark_mention_watches_checked(self, watch_ids) -> None:
+        """Note that these terms have had their first check."""
+        ids = [w for w in watch_ids if w]
+        if not ids:
+            return
+        async with self._connect() as db:
+            await db.execute(
+                f"UPDATE mention_watches SET checked_at = ? WHERE checked_at IS NULL "
+                f"AND id IN ({','.join('?' * len(ids))})", (_utcnow().isoformat(), *ids))
+            await db.commit()
 
     async def get_mentions(self, status: str | None = None, limit: int = 100) -> list[dict]:
         where, params = ("WHERE status = ?", [status]) if status else ("", [])
@@ -1483,10 +1513,16 @@ class StateManager:
             await self.set_setting(key, seen)
         return seen
 
-    async def events_due_for(self, endpoint: str, *, since: str = "", limit: int = 50) -> list[dict]:
-        """Events this endpoint has not had yet and is due to be sent, oldest first."""
+    async def events_due_for(self, endpoint: str, *, since: str = "", limit: int = 50,
+                             types=None) -> list[dict]:
+        """Events this endpoint has not had yet and is due to be sent, oldest
+        first. ``types`` keeps only those event types."""
         now = _utcnow()
         floor = max(since or "", (now - timedelta(hours=72)).isoformat())
+        only, params = "", []
+        if types is not None:
+            types = list(types) or [""]
+            only, params = f"AND e.type IN ({','.join('?' * len(types))}) ", types
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
@@ -1494,9 +1530,24 @@ class StateManager:
                     "LEFT JOIN event_deliveries d ON d.event_id = e.id AND d.endpoint = ? "
                     "WHERE e.created_at >= ? AND (d.event_id IS NULL OR "
                     "  (d.status = 'retrying' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?))) "
-                    "ORDER BY e.created_at, e.rowid LIMIT ?",
-                    (endpoint, floor, now.isoformat(), limit)) as cursor:
+                    f"{only}ORDER BY e.created_at, e.rowid LIMIT ?",
+                    (endpoint, floor, now.isoformat(), *params, limit)) as cursor:
                 return [dict(r) for r in await cursor.fetchall()]
+
+    async def skip_unwanted_events(self, endpoint: str, wanted, *, since: str = "") -> int:
+        """Mark, in one write, every recent event of a type this endpoint
+        didn't ask for as skipped, so those never queue ahead of ones it wants."""
+        now = _utcnow()
+        floor = max(since or "", (now - timedelta(hours=72)).isoformat())
+        wanted = list(wanted) or [""]
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "INSERT OR IGNORE INTO event_deliveries (event_id, endpoint, status, attempts, updated_at) "
+                "SELECT e.id, ?, 'skipped', 0, ? FROM events e WHERE e.created_at >= ? "
+                f"AND e.type NOT IN ({','.join('?' * len(wanted))})",
+                (endpoint, now.isoformat(), floor, *wanted))
+            await db.commit()
+            return cursor.rowcount
 
     async def record_delivery(self, event_id: str, endpoint: str, *, status: str, attempts: int,
                               response_status: int = 0, error: str = "",

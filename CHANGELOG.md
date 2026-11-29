@@ -7,6 +7,14 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Added
+
+- **Alerts for brand mentions.** A new `mention.found` event sends each new
+  mention, signed, to Slack, Zapier, n8n or a CRM: the post, where it was found,
+  the term it matched and the question/complaint hint. It goes only to a
+  webhook that lists it under `events`, so existing listeners don't change. A
+  term's first check, which reaches back days, is kept without alerts.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already
