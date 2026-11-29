@@ -5300,7 +5300,7 @@ async function personMeeting() {
 // ── Events and webhooks: what other tools can listen to ──
 
 const EVENT_NAMES = {'lead.created': 'New lead', 'reply.received': 'Reply', 'meeting.booked': 'Meeting booked',
-                     'stage.changed': 'Stage change'};
+                     'stage.changed': 'Stage change', 'mention.found': 'New mention'};
 
 async function loadEvents() {
   const el = document.getElementById('events-body');
@@ -5326,8 +5326,10 @@ function eventsHtml(data) {
   const word = {delivered: 'Delivered', retrying: 'Retrying', failed: 'Gave up', skipped: 'Not wanted'};
   const evRows = (data.events || []).map(ev => {
     const p = (ev.data && ev.data.person) || {};
-    const who = p.name || p.email || '';
-    const what = ev.type === 'stage.changed' ? String(ev.data.from || '').replace(/_/g, ' ') + ' to ' + String(ev.data.to || '').replace(/_/g, ' ')
+    const m = (ev.data && ev.data.mention) || {};
+    const who = ev.type === 'mention.found' ? ((ev.data.watch || {}).term || '') : (p.name || p.email || '');
+    const what = ev.type === 'mention.found' ? [m.source_label, m.title].filter(Boolean).join(': ')
+      : ev.type === 'stage.changed' ? String(ev.data.from || '').replace(/_/g, ' ') + ' to ' + String(ev.data.to || '').replace(/_/g, ' ')
       : ev.type === 'reply.received' ? String(ev.data.intent || '').replace(/_/g, ' ')
       : ev.type === 'meeting.booked' ? ((ev.data.meeting || {}).starts_at ? formatDate(ev.data.meeting.starts_at) : 'no time given')
       : (p.company || '');
@@ -5339,7 +5341,7 @@ function eventsHtml(data) {
         (word[d.status] || escHtml(d.status)) + (d.attempts > 1 ? ' (' + d.attempts + ')' : '') + '</span>').join('') ||
         (eps.length ? '<span class="tag">Queued</span>' : '')) + '</div>';
   }).join('');
-  const sample = 'webhooks:\n  - url: https://hooks.example.com/sellbird\n    secret_env: SELLBIRD_WEBHOOK_SECRET\n    events: [reply.received, meeting.booked]   # leave out for all four';
+  const sample = 'webhooks:\n  - url: https://hooks.example.com/sellbird\n    secret_env: SELLBIRD_WEBHOOK_SECRET\n    events: [reply.received, meeting.booked]   # leave out for all four\n  - url: https://hooks.example.com/mentions\n    secret_env: SELLBIRD_WEBHOOK_SECRET\n    events: [mention.found]   # new brand mentions: only sent when listed';
   return '<div class="secs">' +
     '<section class="sec"><h2>Where events go</h2><div class="w">' + epRows +
       '<p class="w-f">Set in ' + escHtml(data.config_file || 'sellbird.yaml') + '. The secret lives in .env, never in that file.</p></div>' +

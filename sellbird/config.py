@@ -899,7 +899,8 @@ class WebhookConfig(BaseModel):
     """One address that hears about events (sellbird.events): a reply, a new
     lead, a booking, a stage change. Every request is signed with the secret
     in the environment variable ``secret_env`` (never written in this file).
-    ``events`` empty means all four."""
+    ``events`` empty means those four. ``mention.found`` (a new brand
+    mention) is sent only when it is listed here."""
     url: str
     secret_env: str = "SELLBIRD_WEBHOOK_SECRET"
     events: list[str] = []

@@ -1708,6 +1708,8 @@ async def check_mentions(request: Request):
     if not await state.get_mention_watches(active_only=True):
         return _refuse("Nothing is being watched yet. Add a term first.", 409)
     report = await mentions.check(state, config, allow_paid=_who(request) == "you")
+    if report.get("found"):
+        _deliver_events_soon(state)   # mention.found events go out now, not next cycle
     return {"success": True, **report}
 
 

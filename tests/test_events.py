@@ -162,6 +162,46 @@ def test_an_endpoint_only_hears_the_events_it_asked_for_and_none_without_a_secre
     assert all("nosecret" not in c["url"] for c in http.calls)
 
 
+def test_a_new_mention_goes_only_to_an_endpoint_that_asked_for_it(state, monkeypatch):
+    monkeypatch.setenv("ALERT_SECRET", "alert-secret")
+    everything = WebhookConfig(url=URL)                                       # no list: the four
+    alerts = WebhookConfig(url="https://alerts.example.com/in", secret_env="ALERT_SECRET",
+                           events=["mention.found"])
+    assert events.endpoint_problem(alerts) == ""
+    assert events.describe_endpoints(_config(everything))[0]["events"] == list(events.DEFAULT_EVENTS)
+    config, http = _config(everything, alerts), FakeClient()
+    run(events.deliver_pending(config, state, client=http))
+    watch = run(state.add_mention_watch("Example Roofing"))
+    run(state.add_mention(watch_id=watch, term="Example Roofing", watch_kind="brand", source="hackernews",
+                          url="https://news.ycombinator.com/item?id=1", title="Anyone used Example Roofing?",
+                          author="kestrel_9", hint="question", announce=True, source_label="Hacker News"))
+    run(state.add_mention(watch_id=watch, term="Example Roofing", watch_kind="brand", source="news",
+                          url="https://news.example/quiet", title="Kept quietly"))   # not announced
+    _add(state)
+    report = run(events.deliver_pending(config, state, client=http))
+    assert report["delivered"] == 2
+    assert sorted((c["url"], c["headers"]["Sellbird-Event"]) for c in http.calls) == [
+        ("https://alerts.example.com/in", "mention.found"), (URL, "lead.created")]
+    sent = json.loads(next(c["body"] for c in http.calls if c["url"] != URL))
+    assert sent["data"]["mention"]["url"] == "https://news.ycombinator.com/item?id=1"
+    assert sent["data"]["watch"]["term"] == "Example Roofing"
+
+
+def test_a_burst_of_mentions_never_holds_up_an_endpoint_that_did_not_ask_for_them(state):
+    config, http = _config(), FakeClient()                                    # no list: the four
+    run(events.deliver_pending(config, state, client=http))
+    watch = run(state.add_mention_watch("Example Roofing"))
+    for i in range(events.BATCH + 10):
+        run(state.add_mention(watch_id=watch, term="Example Roofing", watch_kind="brand", source="hackernews",
+                              url=f"https://news.ycombinator.com/item?id={i}", announce=True))
+    _add(state)                                                               # after all of them
+    assert run(events.deliver_pending(config, state, client=http))["delivered"] == 1
+    assert [c["headers"]["Sellbird-Event"] for c in http.calls] == ["lead.created"]
+    shown = [e for e in run(state.get_events(limit=200)) if e["type"] == "mention.found"]
+    assert len(shown) == events.BATCH + 10
+    assert all([d["status"] for d in e["deliveries"]] == ["skipped"] for e in shown)   # "Not wanted"
+
+
 def test_nothing_is_sent_when_no_endpoint_is_set(state):
     from types import SimpleNamespace
     _add(state)
