@@ -4425,7 +4425,8 @@ async function dismissLead(id) {
 
 // ── Mentions: what people wrote, and what you do with each ──
 
-const MENTION_SOURCE = {hackernews: 'Hacker News', news: 'News', reddit: 'Reddit', youtube: 'YouTube', web: 'Web'};
+const MENTION_SOURCE = {hackernews: 'Hacker News', news: 'News', reddit: 'Reddit', youtube: 'YouTube', web: 'Web',
+                        bluesky: 'Bluesky', rss: 'Your feeds'};
 const MENTION_KIND = {buyer: ['A buyer', 'acc'], complaint: ['A complaint', 'bad'], praise: ['Praise', 'good'],
                       competitor: ['About a competitor', ''], other: ['Other', '']};
 const MENTION_HINT = {question: ['Looks like a question', 'acc'], complaint: ['Looks like a complaint', 'wait']};
@@ -4550,9 +4551,10 @@ async function loadMentionSetup() {
       (w.active ? 'Turn off' : 'Turn on') + '</button>' +
       '<button class="btn btn-ghost btn-sm" onclick="watchSet(' + jsq(w.id) + ',{remove:true})">Remove</button></div></div>').join('');
   const sources = (d.sources || []).map(s => {
-    const state = !s.on ? ['Off', ''] : s.ready ? ['On', 'good'] : ['Needs a key', 'wait'];
+    const state = !s.on ? ['Off', ''] : s.ready ? ['On', 'good'] : [s.needs.length ? 'Needs a key' : 'Needs setup', 'wait'];
     return '<div class="row"><div class="grow"><p class="t">' + escHtml(s.label) + '</p><p class="s">' + escHtml(s.cost) + '.' +
       (s.needs.length ? ' Needs <code>' + s.needs.map(escHtml).join('</code> and <code>') + '</code> in .env.' : '') +
+      (s.setup && !s.ready ? ' ' + escHtml(s.setup) + ' in ' + file + '.' : '') +
       (!s.on ? ' Add <code>' + escHtml(s.key) + '</code> to <code>mentions.sources</code> in ' + file + ' to use it.' : '') + '</p></div>' +
       '<span class="tag ' + state[1] + '">' + state[0] + '</span>' +
       (s.on && !s.ready && s.needs.length ? fixBtn('Add the key', 'settings', '', 'btn-secondary') : '') +

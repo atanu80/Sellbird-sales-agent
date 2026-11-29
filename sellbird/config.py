@@ -881,11 +881,16 @@ class MentionsConfig(BaseModel):
     """Brand mentions (sellbird.mentions): Sellbird searches for the terms
     you watch and lists what it finds. It only ever searches and reads; it
     never posts. Nothing runs until at least one term is being watched."""
-    # Where to look. hackernews and news need no key. reddit and youtube use
-    # your own free keys and are skipped without them. "web" (a web search
-    # through your Serper or TinyFish key) is left out until you add it,
-    # because Serper searches are paid for with credits.
-    sources: list[str] = ["hackernews", "news", "reddit", "youtube"]
+    # Where to look. hackernews, news and bluesky need no key. reddit and
+    # youtube use your own free keys and are skipped without them. rss reads
+    # the feeds listed under ``feeds`` and is skipped until there is one.
+    # "web" (a web search through your Serper or TinyFish key) is left out
+    # until you add it, because Serper searches are paid for with credits.
+    sources: list[str] = ["hackernews", "news", "reddit", "youtube", "bluesky", "rss"]
+    # RSS or Atom feeds to read on every check: a forum, a blog, a Google
+    # Alerts feed. Each is read once per check and matched against every
+    # watched term.
+    feeds: list[str] = Field(default_factory=list)
     # How often the running engine checks. Each check is one search per
     # watched term per source.
     check_every_hours: int = Field(default=6, ge=1, le=168)
@@ -893,6 +898,26 @@ class MentionsConfig(BaseModel):
     lookback_days: int = Field(default=7, ge=1, le=30)
     # The most results kept per term per source in one check.
     max_per_search: int = Field(default=10, ge=1, le=50)
+
+    @field_validator("feeds", mode="before")
+    @classmethod
+    def _feeds(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        feeds = []
+        for raw in value:
+            url = str(raw or "").strip()
+            if not url:
+                continue
+            if not re.match(r"^https?://[^\s/]+", url, re.I):
+                raise ValueError(f"mentions.feeds: {url[:80]!r} is not a web address (http:// or https://)")
+            if url not in feeds:
+                feeds.append(url)
+        if len(feeds) > 20:
+            raise ValueError("mentions.feeds: 20 feeds is the most Sellbird reads")
+        return feeds
 
 
 class WebhookConfig(BaseModel):

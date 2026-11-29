@@ -170,10 +170,11 @@ compliance:
 #   form_senders: ["forms@example.com"]
 
 # Brand mentions: where Sellbird looks for the terms you watch (add those
-# under Set up, Brand mentions). "web" uses your Serper or TinyFish key.
-# See docs/mentions.md.
+# under Set up, Brand mentions). "web" uses your Serper or TinyFish key;
+# "rss" reads the feeds you list. See docs/mentions.md.
 # mentions:
-#   sources: [hackernews, news, reddit, youtube, web]
+#   sources: [hackernews, news, reddit, youtube, bluesky, rss, web]
+#   feeds: [https://forum.example/latest.rss]
 #   check_every_hours: 6
 
 # Tell another tool about every reply, new lead, booking and stage change.
