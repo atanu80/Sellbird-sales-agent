@@ -28,8 +28,8 @@ webhooks:
 
 Leaving out `events` sends the four events about people. `mention.found` goes
 only to an endpoint that names it, so a listener you already have never starts
-receiving posts it wasn't built for. To get mentions in Slack, add an endpoint
-just for them:
+receiving posts it wasn't built for. To get mentions, add an endpoint just for
+them:
 
 ```yaml
   - url: https://hooks.example.com/mentions

@@ -55,9 +55,9 @@ One source failing does not stop the others; the set up screen says which one fa
 
 ## Get an alert
 
-Mentions don't wait for you to open the dashboard. Each new one can go to Slack,
-Zapier, n8n or your CRM as a signed `mention.found` event. Add an endpoint that
-lists it under `webhooks:`:
+Mentions don't wait for you to open the dashboard. Each new one can go to
+Zapier, n8n, Make or your CRM as a signed `mention.found` event. Add an endpoint
+that lists it under `webhooks:`:
 
 ```yaml
 webhooks:
@@ -65,6 +65,10 @@ webhooks:
     secret_env: SELLBIRD_WEBHOOK_SECRET
     events: [mention.found]
 ```
+
+Slack can't read Sellbird's events directly: its webhooks need their own
+message format. To get mentions in Slack, point the endpoint at Zapier, n8n or
+Make, and have it post the message.
 
 It is sent only to endpoints that name it. Each event carries the post, where
 it was found, the term it matched, and the `question` / `complaint` hint, so you
