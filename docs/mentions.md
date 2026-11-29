@@ -33,10 +33,25 @@ The whole phrase is searched for, so an exact name finds more than a long senten
 | **Reddit** | Your own free Reddit app: `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | Posts, through Reddit's own API | Posts only, not comments |
 | **YouTube** | Your own free key: `YOUTUBE_API_KEY` | Videos whose title or description has the term | About 100 searches a day on the free quota |
 | **Web search** | `SERPER_API_KEY` (2,500 free searches, then paid credits) or `TINYFISH_API_KEY` (free) | Blogs, forums, review pages, and whatever a search engine has indexed from social sites | Only what the search engine shows. Not on by default |
+| **Bluesky** | Nothing | Posts, through Bluesky's public search | Bluesky could start asking for a login to search at any time; if it does, the set up screen says so and the other sources carry on. Its author can become a lead |
+| **Your feeds** | Feed addresses under `mentions.feeds` | Items in RSS or Atom feeds you choose: a local forum, an industry blog, a Google Alerts feed | Only what those feeds publish. Each is read once per check and matched against every term. 20 feeds at most, 2 MB each |
 
-On by default: Hacker News, News, Reddit and YouTube. The last two are skipped until their keys are in `.env`. Web search is off until you add `web` to `mentions.sources`, because Serper searches are paid for with credits.
+On by default: Hacker News, News, Reddit, YouTube, Bluesky and your feeds. Reddit and YouTube are skipped until their keys are in `.env`, and your feeds until you list one. Web search is off until you add `web` to `mentions.sources`, because Serper searches are paid for with credits.
 
-**Two sources work with no account at all: Hacker News and News.** For most local businesses neither is where buyers talk, so expect little until you add a Reddit app or a search key. Both of those are free to start.
+**Four sources work with no account at all: Hacker News, News, Bluesky and your feeds.** For most local businesses buyers talk in local forums and groups, so a feed from the right forum is often worth more than any search. Reddit and a search key are free to start too.
+
+### Adding feeds
+
+List them under `mentions:` in the config file Sellbird reads:
+
+```yaml
+mentions:
+  feeds:
+    - https://forum.example/latest.rss
+    - https://www.google.com/alerts/feeds/00000000000000000000/0000000000000000000
+```
+
+Most forums and blogs publish one (look for RSS, Atom or a feed icon, or add `/feed` or `.rss` to the address). For news about you anywhere on the web, create a Google Alert for your name, choose "Deliver to: RSS feed", and paste its address here. An item counts when every word of a watched term is in its title or text, and items older than `lookback_days` are left out.
 
 **What it does not do.** Sellbird does not scrape Instagram, TikTok, X, Facebook, LinkedIn or review sites: their terms forbid it, and a tool on your computer has no licensed feed from them. Web search finds only what a search engine already shows from those places. It does not track how AI assistants describe you; ask your own agent that directly. If you have a source that offers a proper API, adding one is a small function in `sellbird/mentions.py` (`_FETCHERS`), and contributions are welcome.
 
@@ -75,7 +90,8 @@ Under `mentions:` in the config file Sellbird reads.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `sources` | `[hackernews, news, reddit, youtube]` | Where to look. Add `web` to search the web too |
+| `sources` | `[hackernews, news, reddit, youtube, bluesky, rss]` | Where to look. Add `web` to search the web too |
+| `feeds` | `[]` | RSS or Atom feeds read by the `rss` source. 20 at most |
 | `check_every_hours` | `6` | How often the running engine checks |
 | `lookback_days` | `7` | How far back a check reaches |
 | `max_per_search` | `10` | The most results kept per term per source in one check |

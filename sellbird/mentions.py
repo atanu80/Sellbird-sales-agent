@@ -19,6 +19,10 @@ Sources, and what each needs (``SOURCES``):
 - ``web``         A web search (blogs, forums, review pages and whatever a
                   search engine has indexed from social sites), through your
                   Serper key (paid for with credits) or TinyFish key (free).
+- ``bluesky``     Bluesky posts, through Bluesky's public search. No key.
+- ``rss``         The RSS or Atom feeds you list under ``mentions.feeds``
+                  (a forum, a blog, a Google Alerts feed). Each feed is read
+                  once per check and matched against every term. No key.
 
 Sellbird does not scrape Instagram, TikTok, X, Facebook or LinkedIn, and does
 not read review sites directly: their terms forbid it. The ``web`` source
@@ -36,6 +40,8 @@ from __future__ import annotations
 
 import asyncio
 import html
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 import logging
 import os
 import re
@@ -63,6 +69,11 @@ USER_AGENT = "sellbird-mentions/1.0 (open-source; checks a few terms a few times
 # The news index asks for no more than one request every five seconds, and
 # in practice refuses for longer than that. Requests are spaced well apart.
 NEWS_PAUSE_SECONDS = 15.0
+# Bluesky's own app server. Its public cache (public.api.bsky.app) refuses
+# search; this one answers without a login.
+BLUESKY_SEARCH = "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts"
+# A feed bigger than this is not read: a real feed is a few hundred kilobytes.
+MAX_FEED_BYTES = 2_000_000
 
 SOURCES = {
     "hackernews": {"label": "Hacker News", "needs": [], "cost": "Free, no key"},
@@ -73,10 +84,13 @@ SOURCES = {
                 "cost": "Free with your own key (about 100 searches a day)"},
     "web": {"label": "Web search", "needs": ["SERPER_API_KEY or TINYFISH_API_KEY"],
             "cost": "Serper: one credit a search. TinyFish: free"},
+    "bluesky": {"label": "Bluesky", "needs": [], "cost": "Free, no key"},
+    "rss": {"label": "Your feeds", "needs": [], "cost": "Free, no key",
+            "setup": "List the feeds to read under mentions.feeds"},
 }
 
-# Sources whose author is a person. For news and web search it is a site.
-PERSON_SOURCES = ("hackernews", "reddit", "youtube")
+# Sources whose author is a person. For news, web search and feeds it is a site.
+PERSON_SOURCES = ("hackernews", "reddit", "youtube", "bluesky")
 
 _QUESTION = re.compile(r"\b(recommend\w*|looking for|anyone (know|use|tried)|who (do|does|should)|"
                        r"suggestions?|alternatives? to|which .{0,40}(best|should)|any good)\b|\?", re.I)
@@ -123,8 +137,11 @@ def _env(env, name: str) -> str:
     return str((env if env is not None else os.environ).get(name, "") or "").strip()
 
 
-def source_ready(key: str, env=None) -> bool:
-    """Does this source have what it needs to run?"""
+def source_ready(key: str, env=None, settings=None) -> bool:
+    """Does this source have what it needs to run? ``settings`` is the
+    mentions config, which says which feeds to read."""
+    if key == "rss":
+        return bool(getattr(settings, "feeds", None))
     if key == "reddit":
         return bool(_env(env, "REDDIT_CLIENT_ID") and _env(env, "REDDIT_CLIENT_SECRET"))
     if key == "youtube":
@@ -141,9 +158,10 @@ def spends_credits(key: str, env=None) -> bool:
 
 def sources_status(config, env=None) -> list[dict]:
     """Every source, whether it is on in the config, and whether it can run."""
-    chosen = list(getattr(getattr(config, "mentions", None), "sources", []) or [])
+    settings = getattr(config, "mentions", None)
+    chosen = list(getattr(settings, "sources", []) or [])
     return [{"key": key, "label": meta["label"], "needs": meta["needs"], "cost": meta["cost"],
-             "on": key in chosen, "ready": source_ready(key, env),
+             "setup": meta.get("setup", ""), "on": key in chosen, "ready": source_ready(key, env, settings),
              "spends": spends_credits(key, env)} for key, meta in SOURCES.items()]
 
 
@@ -263,7 +281,156 @@ async def _web(client, term, since, limit, env) -> list[dict]:
             for url, title, snippet, date in rows[:limit]]
 
 
-_FETCHERS = {"hackernews": _hackernews, "news": _news, "reddit": _reddit, "youtube": _youtube, "web": _web}
+_SAFE_PART = re.compile(r"^[A-Za-z0-9._:~-]{1,300}$")
+
+
+async def _bluesky(client, term, since, limit, env) -> list[dict]:
+    response = await client.get(BLUESKY_SEARCH, params={
+        "q": f'"{term}"', "sort": "latest", "limit": min(limit, 100),
+        "since": since.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    if response.status_code in (401, 403):
+        raise RuntimeError("Bluesky now asks for a login to search, which Sellbird does not use")
+    response.raise_for_status()
+    found = []
+    for post in (response.json().get("posts") or []):
+        if not isinstance(post, dict):
+            continue
+        handle = str((post.get("author") or {}).get("handle") or "")
+        rkey = str(post.get("uri") or "").rsplit("/", 1)[-1]
+        text = _text((post.get("record") or {}).get("text"), 300)
+        created = _feed_time((post.get("record") or {}).get("createdAt") or post.get("indexedAt"))
+        if not (_SAFE_PART.match(handle) and _SAFE_PART.match(rkey)) or not _has_term(term, text):
+            continue
+        if created is not None and created < since.astimezone(timezone.utc).replace(tzinfo=None):
+            continue
+        # A post is short (300 characters at most), so all of it is the title.
+        found.append({"url": f"https://bsky.app/profile/{handle}/post/{rkey}", "title": text, "body": "",
+                      "author": handle[:80], "posted_at": created.isoformat()[:19] if created else ""})
+    return found
+
+
+def _local(tag) -> str:
+    """An XML tag without its namespace: ``{http://www.w3.org/2005/Atom}entry`` is ``entry``."""
+    return str(tag).rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+
+def _child(node, *names):
+    for child in node:
+        if _local(child.tag) in names:
+            return child
+    return None
+
+
+def _feed_time(value: str) -> datetime | None:
+    """A feed date (RFC 822 in RSS, ISO 8601 in Atom) as naive UTC."""
+    value = str(value or "").strip()
+    if not value:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def parse_feed(data: bytes, feed_url: str = "") -> list[dict]:
+    """The items of an RSS 2.0, RSS 1.0 or Atom feed: url, title, body,
+    author, posted_at and ``when`` (a datetime, or None when undated).
+
+    A feed that declares its own entities is refused before parsing: real
+    feeds don't, and refusing them closes off entity-expansion attacks
+    whatever XML library version is installed."""
+    if b"<!entity" in data[:65536].lower():
+        raise ValueError("the feed declares XML entities, which Sellbird does not read")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise ValueError("it is not an RSS or Atom feed Sellbird can read") from None
+    channel = _child(root, "channel") if _local(root.tag) != "feed" else None
+    channel = root if channel is None else channel      # an element with no children is falsy: test for None
+    heading = _child(channel, "title")
+    feed_title = _text(heading.text if heading is not None else "", 80)
+    site = (urlparse(feed_url).hostname or "")[:80]
+    items = []
+    for node in root.iter():
+        if _local(node.tag) not in ("item", "entry"):
+            continue
+        fields = {}
+        link = ""
+        for child in node:
+            name = _local(child.tag)
+            if name == "link":
+                rel = child.get("rel")
+                if child.get("href") and rel in (None, "alternate"):
+                    link = link or child.get("href")
+                elif (child.text or "").strip():
+                    link = link or child.text.strip()
+            elif name == "author":
+                fields.setdefault("author", "".join(child.itertext()) if len(child) else (child.text or ""))
+                person = _child(child, "name")
+                if person is not None and person.text:
+                    fields["author"] = person.text
+            elif name not in fields:
+                fields[name] = "".join(child.itertext())
+        if not link and fields.get("guid", "").startswith(("http://", "https://")):
+            link = fields["guid"]
+        title = _text(fields.get("title"), 200)
+        body = _text(fields.get("description") or fields.get("summary") or fields.get("encoded")
+                     or fields.get("content"), 1500)
+        when = _feed_time(fields.get("pubdate") or fields.get("published") or fields.get("updated")
+                          or fields.get("date"))
+        items.append({"url": link.strip(), "title": f"{feed_title}: {title}" if feed_title and title else title,
+                      "body": body, "author": _text(fields.get("creator") or fields.get("author"), 80) or feed_title or site,
+                      "posted_at": when.isoformat()[:19] if when else "", "when": when, "match": f"{title} {body}"})
+    return items
+
+
+async def _read_feed(client, url: str) -> bytes:
+    """Download one feed, refusing anything over MAX_FEED_BYTES."""
+    async with client.stream("GET", url, follow_redirects=True, headers={
+            "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8"}) as response:
+        response.raise_for_status()
+        data = bytearray()
+        async for chunk in response.aiter_bytes():
+            data.extend(chunk)
+            if len(data) > MAX_FEED_BYTES:
+                raise ValueError(f"it is larger than {MAX_FEED_BYTES // 1_000_000} MB")
+    return bytes(data)
+
+
+def _feeds_fetcher(feeds, store: dict):
+    """The ``rss`` source for one check. Every feed is downloaded once, on the
+    first term, and each term after that is matched against what is already
+    in ``store``. One feed failing doesn't stop the others: its problem goes
+    in ``store["problems"]``. Only when every feed fails does the source fail."""
+    async def fetch(client, term, since, limit, env) -> list[dict]:
+        if store.get("items") is None:
+            items, problems = [], []
+            for url in feeds:
+                try:
+                    items.extend(parse_feed(await _read_feed(client, url), url))
+                except Exception as e:
+                    reason = f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) \
+                        else (_text(str(e), 120) or type(e).__name__)
+                    problems.append(f"{(urlparse(url).hostname or url)[:60]}: {reason}")
+            if feeds and len(problems) == len(feeds):
+                raise RuntimeError(problems[0] if len(problems) == 1 else f"none of the {len(feeds)} feeds could be read")
+            store["items"], store["problems"] = items, problems
+        floor = since.astimezone(timezone.utc).replace(tzinfo=None)
+        matched = [item for item in store["items"]
+                   if (item["when"] is None or item["when"] >= floor) and _has_term(term, item["match"])]
+        matched.sort(key=lambda item: item["when"] or datetime.min, reverse=True)
+        return matched[:limit]
+    return fetch
+
+
+_FETCHERS = {"hackernews": _hackernews, "news": _news, "reddit": _reddit, "youtube": _youtube, "web": _web,
+             "bluesky": _bluesky, "rss": None}   # rss is built per check: see _feeds_fetcher
 
 
 # ── a check ──
@@ -308,8 +475,8 @@ async def check(state, config, *, env=None, allow_paid: bool = True, client=None
             if key not in _FETCHERS:
                 report["problems"].append(f"{key}: not a source Sellbird knows")
                 continue
-            if not source_ready(key, env):
-                report["skipped"].append(f"{SOURCES[key]['label']}: no key")
+            if not source_ready(key, env, settings):
+                report["skipped"].append(f"{SOURCES[key]['label']}: " + ("no feeds listed" if key == "rss" else "no key"))
                 continue
             if spends_credits(key, env) and not allow_paid:
                 report["skipped"].append(f"{SOURCES[key]['label']}: spends credits, so only you can run it")
@@ -320,11 +487,13 @@ async def check(state, config, *, env=None, allow_paid: bool = True, client=None
                 # different term each hour so the same ones are not always last.
                 turn = int(datetime.now(timezone.utc).timestamp() // 3600) % len(watches)
                 ordered = watches[turn:] + watches[:turn]
+            feed_store = {}
+            fetch = _feeds_fetcher(settings.feeds, feed_store) if key == "rss" else _FETCHERS[key]
             for index, watch in enumerate(ordered):
                 if key == "news" and index:
                     await pause(NEWS_PAUSE_SECONDS)
                 try:
-                    rows = await _FETCHERS[key](client, watch["term"], since, settings.max_per_search, env)
+                    rows = await fetch(client, watch["term"], since, settings.max_per_search, env)
                     report["searches"] += 1
                 except Exception as e:
                     reason = f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) \
@@ -343,6 +512,8 @@ async def check(state, config, *, env=None, allow_paid: bool = True, client=None
                     if added:
                         report["found"] += 1
                         report["by_source"][key] = report["by_source"].get(key, 0) + 1
+            for problem in feed_store.get("problems") or []:   # feeds that failed while others worked
+                report["problems"].append(f"{SOURCES['rss']['label']}: {problem}")
     finally:
         if own:
             await client.aclose()

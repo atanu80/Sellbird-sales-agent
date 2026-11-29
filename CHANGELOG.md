@@ -7,6 +7,15 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Added
+
+- **Bluesky and your own feeds for brand mentions.** Two new sources, both
+  free with no key: Bluesky posts, through Bluesky's public search, and the
+  RSS or Atom feeds you list under `mentions.feeds` (a local forum, an
+  industry blog, a Google Alerts feed). Each feed is read once per check and
+  matched against every term; one broken feed doesn't stop the others. Both
+  are on by default; feeds do nothing until you list one.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already

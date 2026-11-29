@@ -125,6 +125,157 @@ async def test_one_failing_source_does_not_stop_the_others(state):
     assert "Hacker News" in await state.get_setting(mentions.LAST_REPORT_KEY)
 
 
+# ── Bluesky and your feeds ──
+
+def _iso(delta):
+    return (NOW - delta).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _rfc822(delta):
+    return (NOW - delta).strftime("%a, %d %b %Y %H:%M:%S +0000")
+
+
+RSS = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+  <title>Example Homeowners Forum</title>
+  <item><title>Roofer recommendation after the hail?</title>
+    <link>https://forum.example/t/101</link>
+    <description>&lt;p&gt;Has anyone used &lt;b&gt;Example Roofing&lt;/b&gt;?&lt;/p&gt;</description>
+    <dc:creator>maple_street</dc:creator><pubDate>{_rfc822(timedelta(hours=2))}</pubDate></item>
+  <item><title>Example Roofing, two years on</title><link>https://forum.example/t/50</link>
+    <description>Old thread.</description><pubDate>{_rfc822(timedelta(days=30))}</pubDate></item>
+  <item><title>Gutter cleaning</title><link>https://forum.example/t/102</link>
+    <description>Nothing about roofs.</description><pubDate>{_rfc822(timedelta(hours=3))}</pubDate></item>
+</channel></rss>""".encode()
+
+ATOM = b"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Peakline Watch</title>
+  <entry><title>Peakline Exteriors never called back</title>
+    <link rel="alternate" href="https://blog.example/peakline"/><link rel="edit" href="https://blog.example/edit/1"/>
+    <author><name>Jordan Sample</name></author><summary>Terrible. Looking for alternatives to Peakline Exteriors.</summary></entry>
+</feed>"""
+
+
+def _social(calls, *, bluesky_status=200, feeds=None):
+    """Bluesky's search and a few feeds, answered from memory."""
+    feeds = feeds if feeds is not None else {"forum.example": RSS, "blog.example": ATOM}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        host = request.url.host
+        if host == "api.bsky.app":
+            if bluesky_status != 200:
+                return httpx.Response(bluesky_status)
+            return httpx.Response(200, json={"posts": [
+                {"uri": "at://did:plc:abc/app.bsky.feed.post/3kexample1", "author": {"handle": "kestrel.example"},
+                 "record": {"text": "Can anyone recommend Example Roofing? Hail got us.", "createdAt": _iso(timedelta(hours=1))}},
+                {"uri": "at://did:plc:abc/app.bsky.feed.post/3kexample2", "author": {"handle": "kestrel.example"},
+                 "record": {"text": "Example Roofing, last month", "createdAt": _iso(timedelta(days=40))}},
+                {"uri": "at://did:plc:abc/app.bsky.feed.post/3kexample3", "author": {"handle": "nobody.example"},
+                 "record": {"text": "Only roofing here", "createdAt": _iso(timedelta(hours=1))}},
+                {"uri": "at://did:plc:abc/app.bsky.feed.post/bad key", "author": {"handle": "someone.example"},
+                 "record": {"text": "Example Roofing", "createdAt": _iso(timedelta(hours=1))}},
+            ]})
+        if host in feeds:
+            answer = feeds[host]
+            return answer if isinstance(answer, httpx.Response) else httpx.Response(200, content=answer)
+        return httpx.Response(404)
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+FEEDS = ["https://forum.example/feed.xml", "https://blog.example/atom.xml"]
+
+
+@pytest.mark.asyncio
+async def test_bluesky_needs_no_key_and_keeps_only_recent_real_matches(state):
+    await mentions.add_watch(state, "Example Roofing")
+    calls = []
+    report = await mentions.check(state, _cfg(sources=["bluesky"]), env={}, client=_social(calls), pause=_nothing)
+    assert report["found"] == 1 and report["problems"] == []
+    [found] = await state.get_mentions()
+    assert found["url"] == "https://bsky.app/profile/kestrel.example/post/3kexample1"
+    assert found["title"].startswith("Can anyone recommend") and found["body"] == ""
+    assert found["author"] == "kestrel.example" and found["hint"] == "question"
+    assert calls[0].url.params["q"] == '"Example Roofing"' and calls[0].url.params["sort"] == "latest"
+    assert "bluesky" in mentions.PERSON_SOURCES and mentions.source_ready("bluesky", env={})
+
+
+@pytest.mark.asyncio
+async def test_bluesky_asking_for_a_login_is_reported_plainly(state):
+    await mentions.add_watch(state, "Example Roofing")
+    report = await mentions.check(state, _cfg(sources=["bluesky", "rss"], feeds=FEEDS[:1]), env={},
+                                  client=_social([], bluesky_status=403), pause=_nothing)
+    assert report["problems"] == ["Bluesky: Bluesky now asks for a login to search, which Sellbird does not use"]
+    assert report["by_source"] == {"rss": 1}                      # the feeds still ran
+
+
+@pytest.mark.asyncio
+async def test_each_feed_is_read_once_per_check_and_matched_against_every_term(state):
+    await mentions.add_watch(state, "Example Roofing")
+    await mentions.add_watch(state, "Peakline Exteriors", "competitor")
+    calls = []
+    report = await mentions.check(state, _cfg(sources=["rss"], feeds=FEEDS), env={}, client=_social(calls), pause=_nothing)
+    assert sorted(c.url.host for c in calls) == ["blog.example", "forum.example"]   # once each, not once per term
+    assert report["found"] == 2 and report["searches"] == 2 and report["problems"] == []
+    found = {m["url"]: m for m in await state.get_mentions()}
+    assert set(found) == {"https://forum.example/t/101", "https://blog.example/peakline"}   # not the 30-day-old one
+    forum = found["https://forum.example/t/101"]
+    assert forum["title"] == "Example Homeowners Forum: Roofer recommendation after the hail?"
+    assert forum["body"] == "Has anyone used Example Roofing ?" and forum["author"] == "maple_street"
+    assert forum["source"] == "rss" and forum["term"] == "Example Roofing" and forum["posted_at"]
+    blog = found["https://blog.example/peakline"]
+    assert blog["author"] == "Jordan Sample" and blog["hint"] == "complaint" and blog["watch_kind"] == "competitor"
+    assert "rss" not in mentions.PERSON_SOURCES                    # a feed's author is a site, not a lead
+
+
+@pytest.mark.asyncio
+async def test_one_broken_feed_is_reported_and_the_others_still_count(state):
+    await mentions.add_watch(state, "Example Roofing")
+    feeds = {"forum.example": RSS, "blog.example": httpx.Response(500), "bad.example": b"<html>not a feed"}
+    report = await mentions.check(state, _cfg(sources=["rss"], feeds=FEEDS + ["https://bad.example/feed"]), env={},
+                                  client=_social([], feeds=feeds), pause=_nothing)
+    assert report["found"] == 1
+    assert report["problems"] == ["Your feeds: blog.example: HTTP 500",
+                                  "Your feeds: bad.example: it is not an RSS or Atom feed Sellbird can read"]
+    everything_down = await mentions.check(state, _cfg(sources=["rss"], feeds=FEEDS[1:]), env={},
+                                           client=_social([], feeds={"blog.example": httpx.Response(503)}), pause=_nothing)
+    assert everything_down["problems"] == ["Your feeds: blog.example: HTTP 503"] and everything_down["searches"] == 0
+
+
+@pytest.mark.asyncio
+async def test_feeds_are_skipped_until_one_is_listed(state):
+    await mentions.add_watch(state, "Example Roofing")
+    report = await mentions.check(state, _cfg(sources=["rss"]), env={}, client=_social([]), pause=_nothing)
+    assert report["skipped"] == ["Your feeds: no feeds listed"] and report["searches"] == 0
+    shown = {s["key"]: s for s in mentions.sources_status(_cfg(), env={})}
+    assert shown["rss"]["on"] and not shown["rss"]["ready"] and shown["rss"]["setup"]
+    assert shown["bluesky"]["on"] and shown["bluesky"]["ready"]
+    assert {s["key"]: s for s in mentions.sources_status(_cfg(feeds=FEEDS), env={})}["rss"]["ready"]
+
+
+def test_a_feed_that_declares_entities_or_is_too_big_is_not_read():
+    bomb = b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;">]><rss><channel><title>&b;</title></channel></rss>'
+    with pytest.raises(ValueError, match="entities"):
+        mentions.parse_feed(bomb)
+    huge = {"forum.example": b"<rss>" + b" " * (mentions.MAX_FEED_BYTES + 10) + b"</rss>"}
+
+    async def read():
+        async with _social([], feeds=huge) as client:
+            return await mentions._read_feed(client, FEEDS[0])
+    with pytest.raises(ValueError, match="larger than"):
+        run(read())
+
+
+def test_feeds_in_the_config_must_be_web_addresses_and_at_most_twenty():
+    assert MentionsConfig(feeds=" https://forum.example/feed ").feeds == ["https://forum.example/feed"]
+    assert MentionsConfig(feeds=FEEDS + FEEDS[:1]).feeds == FEEDS                      # duplicates dropped
+    with pytest.raises(ValueError):
+        MentionsConfig(feeds=["file:///etc/passwd"])
+    with pytest.raises(ValueError):
+        MentionsConfig(feeds=[f"https://feed{i}.example/rss" for i in range(21)])
+    assert "bluesky" in MentionsConfig().sources and "rss" in MentionsConfig().sources
+
+
 @pytest.mark.asyncio
 async def test_the_engine_checks_only_when_due_and_only_when_something_is_watched(state):
     cfg = _cfg(sources=[], check_every_hours=6)
