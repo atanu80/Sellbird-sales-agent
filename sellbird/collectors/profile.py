@@ -328,6 +328,66 @@ def _text(html: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"(?s)<[^>]+>", " ", _strip_code(html)))
 
 
+# ── Selling item by item: marketplaces, pallets, auctions ──
+# Read from the homepage only, so they cost nothing. A storefront or auction
+# counts when the site links to its own page there, not when it only names
+# the marketplace ("Pay with Amazon", "as seen on eBay").
+_HREF_RE = re.compile(r"""href\s*=\s*["']([^"']+)["']""", re.I)
+MARKETPLACE_STOREFRONTS = (
+    ("eBay", re.compile(r"(?:^|//)(?:www\.)?ebay\.[a-z.]+/(?:str|usr)/[\w.-]+", re.I)),
+    ("Amazon", re.compile(r"(?:^|//)(?:www\.)?amazon\.[a-z.]+/(?:shops/[\w-]+|s\?(?:[^\s\"']*&)?me=[A-Z0-9]+|stores/[\w-]+)", re.I)),
+    ("Walmart", re.compile(r"(?:^|//)(?:www\.)?walmart\.com/(?:seller|global/seller)/\d+", re.I)),
+    ("Etsy", re.compile(r"(?:^|//)(?:www\.)?etsy\.com/shop/[\w-]+", re.I)),
+    ("Whatnot", re.compile(r"(?:^|//)(?:www\.)?whatnot\.com/user/[\w.-]+", re.I)),
+    ("Poshmark", re.compile(r"(?:^|//)(?:www\.)?poshmark\.com/closet/[\w.-]+", re.I)),
+    ("Mercari", re.compile(r"(?:^|//)(?:www\.)?mercari\.com/u/\d+", re.I)),
+)
+AUCTION_PLATFORMS = (
+    ("HiBid", re.compile(r"(?:^|//)(?:[\w-]+\.)?hibid\.com/", re.I)),
+    ("Proxibid", re.compile(r"(?:^|//)(?:www\.)?proxibid\.com/", re.I)),
+    ("BidSpotter", re.compile(r"(?:^|//)(?:www\.)?bidspotter\.com/", re.I)),
+    ("AuctionZip", re.compile(r"(?:^|//)(?:www\.)?auctionzip\.com/", re.I)),
+    ("MaxSold", re.compile(r"(?:^|//)(?:www\.)?maxsold\.com/", re.I)),
+    ("Wavebid", re.compile(r"(?:^|//)(?:[\w-]+\.)?wavebid\.com/", re.I)),
+    ("AuctionMethod", re.compile(r"(?:^|//)(?:[\w-]+\.)?auctionmethod\.com/", re.I)),
+    ("Auction Mobility", re.compile(r"(?:^|//)(?:[\w-]+\.)?auctionmobility\.com/", re.I)),
+)
+_OWN_AUCTIONS = re.compile(r"\bonline auctions?\b", re.I)
+_BIDDING = re.compile(r"\b(?:bid now|place (?:a|your) bids?|bidding (?:opens|closes|ends|starts)|start bidding|register to bid)\b", re.I)
+_PALLET_STOCK = re.compile(
+    r"\b(?:truck\s?loads?|pallets?|unmanifested|manifested loads?|customer returns|"
+    r"liquidation loads?|overstock loads?|amazon returns|returned merchandise)\b", re.I)
+
+
+def _hrefs(html: str) -> list[str]:
+    return _HREF_RE.findall(html or "")
+
+
+def marketplace_storefronts(html: str) -> list[str]:
+    """The marketplaces whose storefront the page links to, in a fixed order."""
+    links = _hrefs(html)
+    return [name for name, rx in MARKETPLACE_STOREFRONTS if any(rx.search(h) for h in links)]
+
+
+def online_auctions(html: str) -> list[str]:
+    """Where the business runs online auctions: auction platforms it links
+    to, or "own site" when its own page says it runs online auctions and
+    asks for bids. [] when neither."""
+    links = _hrefs(html)
+    found = [name for name, rx in AUCTION_PLATFORMS if any(rx.search(h) for h in links)]
+    if not found:
+        text = _text(html)
+        if _OWN_AUCTIONS.search(text) and _BIDDING.search(text):
+            found = ["own site"]
+    return found
+
+
+def stocks_from_pallets(html: str) -> bool:
+    """The visible page says stock comes in by the pallet or truckload, or
+    as returns or unmanifested loads."""
+    return bool(_PALLET_STOCK.search(_text(html)))
+
+
 # ── YC_BACKED: what a company says about itself on its own site ──
 # Never read from ycombinator.com or YC's other sites, whose terms forbid
 # scraping and collecting founders' contacts. What counts is the company's
@@ -1166,6 +1226,13 @@ class ProfileCollector:
         tech = self.detect_tech(home)
         if tech:
             add("TECH_STACK", text=", ".join(tech))
+
+        # Selling item by item (resellers, bin stores, liquidators)
+        stores = marketplace_storefronts(home)
+        add("SELLS_ON_MARKETPLACE", num=len(stores), text=", ".join(stores))
+        add("PALLET_STOCK", num=1 if stocks_from_pallets(home) else 0)
+        auctions = online_auctions(home)
+        add("RUNS_ONLINE_AUCTIONS", num=1 if auctions else 0, text=", ".join(auctions))
 
         # Structured data gap
         has_schema = bool(re.search(r'application/ld\+json', home, re.I)

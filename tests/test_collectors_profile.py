@@ -289,3 +289,63 @@ async def test_profile_uses_homepage_brand_over_service_location_title(
         await c.run([{"id": cid, "name": current, "domain": domain}])
     assert (await state.get_company_by_domain(domain)).name == brand
     assert (await state.get_prospect(pid)).company == brand
+
+
+# ── selling item by item: marketplaces, pallets, auctions ──
+
+from sellbird.collectors.profile import (  # noqa: E402
+    marketplace_storefronts, online_auctions, stocks_from_pallets,
+)
+
+
+def test_marketplace_storefronts_need_a_link_to_their_own_page():
+    html = """<a href="https://www.ebay.com/str/acmebins">Our eBay store</a>
+              <a href="https://www.whatnot.com/user/acme_bins">Live on Whatnot</a>
+              <a href="https://poshmark.com/closet/acmebins">Poshmark</a>
+              <a href="https://www.amazon.com/s?me=A1EXAMPLE123">Amazon storefront</a>"""
+    assert marketplace_storefronts(html) == ["eBay", "Amazon", "Whatnot", "Poshmark"]
+
+
+def test_naming_a_marketplace_is_not_a_storefront():
+    html = """<p>We buy Amazon and Walmart returns.</p>
+              <a href="https://pay.amazon.com/">Pay with Amazon</a>
+              <a href="https://www.ebay.com/">eBay</a>
+              <a href="https://www.etsy.com/">Etsy</a>"""
+    assert marketplace_storefronts(html) == []
+
+
+def test_pallet_stock_reads_the_visible_page():
+    assert stocks_from_pallets("<p>New truckloads every Friday. Bins restocked daily.</p>")
+    assert stocks_from_pallets("<p>Unmanifested customer returns, priced to move.</p>")
+    assert not stocks_from_pallets("<p>Fresh bagels baked every morning.</p>")
+    # Code and markup aren't the page.
+    assert not stocks_from_pallets('<script>var pallets = [];</script><div class="pallet-ui">Hi</div>')
+
+
+def test_online_auctions_from_a_platform_link_or_their_own_bidding():
+    assert online_auctions('<a href="https://acme.hibid.com/catalog/123">Weekly auction</a>') == ["HiBid"]
+    assert online_auctions("<h2>Online auctions every Tuesday</h2><a href='/lots'>Bid now</a>") == ["own site"]
+    # "Auction" alone, with no bidding, isn't enough.
+    assert online_auctions("<p>Ask about our online auction days.</p>") == []
+    assert online_auctions("<p>We sell by the bin.</p>") == []
+
+
+@pytest.mark.asyncio
+async def test_profile_records_the_item_by_item_signals(state):
+    await seed_signal_catalog(state)
+    for code in ("SELLS_ON_MARKETPLACE", "PALLET_STOCK", "RUNS_ONLINE_AUCTIONS"):
+        await state.set_signal_status(code, "confirmed")
+    c = collector(await state.confirmed_signal_codes())
+
+    async def fake_get(url):
+        return ('<html><p>New pallets every week.</p>'
+                '<a href="https://www.ebay.com/str/acmebins">eBay</a>'
+                '<a href="https://acme.hibid.com/">Auctions</a></html>')
+    c._get = fake_get
+    c.state = state
+
+    cid = await state.add_company(Company(name="Acme Bins", domain="acme.com"))
+    obs = {o["signal_code"]: o for o in await c.profile_company(cid, "acme.com")}
+    assert obs["SELLS_ON_MARKETPLACE"]["value_text"] == "eBay" and obs["SELLS_ON_MARKETPLACE"]["value_num"] == 1
+    assert obs["PALLET_STOCK"]["value_num"] == 1
+    assert obs["RUNS_ONLINE_AUCTIONS"]["value_text"] == "HiBid"
