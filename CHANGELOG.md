@@ -7,6 +7,13 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A chain's branches count as one company for stop-on-reply.** Branches
+  found as separate businesses (each its own site or listing page) often all
+  use inboxes at the head office's domain. A reply from one branch now stops
+  the follow-ups to the others, when that domain is a company Sellbird knows.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already

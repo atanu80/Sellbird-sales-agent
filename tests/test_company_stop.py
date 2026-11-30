@@ -3,7 +3,8 @@
 Stop-on-reply used to be per person: the owner wrote back "not interested"
 and the office manager got the follow-up the next morning. Colleagues are
 the same company (company_id), or, for people Sellbird has no company for,
-the same email domain, never a shared free-mail one.
+the same email domain, never a shared free-mail one, and branches whose
+inboxes all sit on a known head office's domain.
 """
 
 import pytest
@@ -162,6 +163,21 @@ async def test_two_companies_on_one_mail_domain_are_not_colleagues(state):
     queued = await _queued(state, bob, "bob@acme.com")
     await _reply(state, "ann@acme.com")
     assert (await _status(state, queued))[0] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_branches_mailing_from_their_head_office_domain_are_colleagues(state):
+    # A chain's branches found as separate businesses (their own listing
+    # pages), every inbox on the head office's domain: one reply stops all.
+    await _company(state, "chain.example")
+    north = await _company(state, "chain-north.example.net")
+    south = await _company(state, "chain-south.example.net")
+    await _person(state, "north@chain.example", north)
+    bob = await _person(state, "south@chain.example", south)
+    queued = await _queued(state, bob, "south@chain.example")
+    await _reply(state, "north@chain.example")
+    status, error = await _status(state, queued)
+    assert status == "cancelled" and COLLEAGUE_REPLIED in error
 
 
 @pytest.mark.asyncio
