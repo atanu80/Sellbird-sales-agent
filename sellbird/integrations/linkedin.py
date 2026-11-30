@@ -28,6 +28,82 @@ USER_AGENT = (
     "Chrome/120.0.0.0 Safari/537.36"
 )
 
+# LinkedIn's sign-in fields, old ids first, then what the field is.
+USERNAME_FIELD = ("#username, input[name='session_key'], "
+                  "input[autocomplete='username'], input[type='email']")
+PASSWORD_FIELD = "#password, input[name='session_password'], input[type='password']"
+
+LOGIN_URL = "https://www.linkedin.com/login"
+# Pages LinkedIn only shows someone who is signed in.
+SIGNED_IN_PATHS = ("/feed", "/mynetwork", "/in/", "/search/", "/messaging", "/notifications")
+# LinkedIn's sign-in cookie: without it a saved session isn't signed in.
+SESSION_COOKIE = "li_at"
+
+
+def is_signed_in_url(url: str) -> bool:
+    """True when ``url`` is a LinkedIn page only a signed-in member sees."""
+    from urllib.parse import urlparse
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "linkedin.com" and not host.endswith(".linkedin.com"):
+        return False
+    return any(parsed.path.startswith(p) for p in SIGNED_IN_PATHS)
+
+
+def save_cookies(cookies: list):
+    """Keep a LinkedIn session for the next run. Owner-only: it's a login."""
+    try:
+        COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        COOKIES_PATH.write_text(json.dumps(cookies), encoding="utf-8")
+        try:
+            COOKIES_PATH.chmod(0o600)  # session cookies are credentials
+        except OSError:
+            pass
+    except OSError as e:
+        logger.warning(f"Could not save LinkedIn cookies: {e}")
+
+
+async def login_by_hand(timeout_s: float = 600, poll_s: float = 2.0, playwright=None) -> bool:
+    """Open a visible browser on LinkedIn's sign-in page and wait for the
+    person to sign in, security check included, then save the session for
+    the Scout. Sellbird never sees or types the password: it only reads the
+    page address and, once signed in, the browser's cookies.
+
+    Returns True once a signed-in session is saved; False if the window was
+    closed or ``timeout_s`` passed first."""
+    if playwright is None:
+        from playwright.async_api import async_playwright
+        playwright = async_playwright
+    async with playwright() as pw:
+        browser = await pw.chromium.launch(headless=False)
+        try:
+            # The same fingerprint the Scout uses, so the session carries over.
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 800}, user_agent=USER_AGENT)
+            page = await context.new_page()
+            await page.goto(LOGIN_URL, timeout=60000)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_s
+            while loop.time() < deadline:
+                if page.is_closed():
+                    return False
+                if is_signed_in_url(page.url):
+                    cookies = await context.cookies()
+                    if any(c.get("name") == SESSION_COOKIE for c in cookies):
+                        save_cookies(cookies)
+                        return True
+                await asyncio.sleep(poll_s)
+            return False
+        finally:
+            try:
+                await browser.close()
+            except Exception as e:
+                logger.debug(f"Error closing browser: {e}")
+
+
 # Hard daily caps — conservative on purpose. LinkedIn restricts accounts
 # that view too many profiles or run too many searches per day.
 MAX_DAILY_SEARCH_PAGES = 20
@@ -149,15 +225,7 @@ class LinkedInAutomation:
         self.page = await self.context.new_page()
 
     def _save_cookies_sync(self, cookies: list):
-        try:
-            COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
-            COOKIES_PATH.write_text(json.dumps(cookies), encoding="utf-8")
-            try:
-                COOKIES_PATH.chmod(0o600)  # session cookies are credentials
-            except OSError:
-                pass
-        except OSError as e:
-            logger.warning(f"Could not save LinkedIn cookies: {e}")
+        save_cookies(cookies)
 
     async def stop(self):
         """Save cookies and close browser."""
@@ -213,11 +281,17 @@ class LinkedInAutomation:
             return True
 
         try:
-            await self.page.fill("#username", self.email)
+            # LinkedIn's sign-in form no longer has fixed ids (#username,
+            # #password): the fields carry generated ids, so find them by
+            # what they are. The page can hold a second, hidden copy of the
+            # form, so only a visible field counts.
+            await self.page.locator(USERNAME_FIELD).locator("visible=true").first.fill(
+                self.email, timeout=30000)
             await self._random_delay(0.5, 1.5)
-            await self.page.fill("#password", self.password)
+            password = self.page.locator(PASSWORD_FIELD).locator("visible=true").first
+            await password.fill(self.password, timeout=30000)
             await self._random_delay(0.5, 1.5)
-            await self.page.click('button[type="submit"]')
+            await password.press("Enter")
             await self._wait_settled()
 
             if "feed" in self.page.url or "mynetwork" in self.page.url:
@@ -231,7 +305,7 @@ class LinkedInAutomation:
             if "checkpoint" in self.page.url or "challenge" in self.page.url:
                 logger.warning(
                     "LinkedIn security checkpoint detected. "
-                    "Please log in manually and save cookies."
+                    "Run 'sellbird linkedin login' to sign in by hand."
                 )
                 return False
 
