@@ -7,6 +7,13 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Outbox shows every draft waiting.** It loaded the first 100 drafts by
+  send time, and follow-ups planned days ago sort ahead of new first emails,
+  so with a long queue most new first emails never appeared. It now loads the
+  whole queue (up to 2,000).
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already

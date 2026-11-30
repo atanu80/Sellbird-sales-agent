@@ -2766,6 +2766,11 @@ async def _with_context(items: list[dict]) -> list[dict]:
     return items
 
 
+# Drafts the Outbox loads at once. High enough to be the whole queue in
+# practice, so every draft waiting can be reviewed.
+OUTBOX_PENDING_LIMIT = 2000
+
+
 @app.get("/api/outbox")
 async def get_outbox_api():
     """Outbox queue + kill-switch state for the Outbox tab."""
@@ -2778,9 +2783,12 @@ async def get_outbox_api():
         return {
             **_compliance_view(),
             "paused": await state.get_setting("sending_paused"),
+            # The whole queue, not its first page: the list is ordered by send
+            # time, and follow-ups planned days ago sort ahead of new first
+            # emails, so a short page hid most new first emails.
             "pending": await _with_context(
-                await state.get_outbox(status="pending_review", limit=100)),
-            # The list stops at 100; the count is every one waiting.
+                await state.get_outbox(status="pending_review", limit=OUTBOX_PENDING_LIMIT)),
+            # The list stops at OUTBOX_PENDING_LIMIT; the count is every one waiting.
             "pending_total": int((await query_db(
                 "SELECT COUNT(*) AS n FROM outbox WHERE status = 'pending_review'"))[0]["n"]),
             # Mail going out right now leads the list.
