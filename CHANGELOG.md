@@ -7,6 +7,14 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Today counts every draft, not just the first 200.** Today read the
+  Outbox as a list capped at 200 and showed its length, so with more drafts
+  than that "Waiting on you", the Outbound badge and the "emails waiting for
+  approval" card all stopped at 200 while the Pipeline said the real number.
+  Today now counts them.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already
