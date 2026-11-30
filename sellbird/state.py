@@ -86,18 +86,24 @@ def _email_domain(alias: str) -> str:
 def _colleagues(p: str, c: str) -> str:
     """SQL: prospect ``c`` works with prospect ``p``. The same company; or,
     when either has no company, the same email domain, never a shared one
-    and never one that isn't the known side's own company domain."""
+    and never one that isn't the known side's own company domain; or, when
+    they're on file under two companies, an address at the same domain that
+    is itself a company Sellbird knows. A chain's branches are often found
+    as separate businesses (each its own site or listing page) whose mail
+    all goes to the head office's domain: that's one organisation."""
     domain = _email_domain(p)
     free = ", ".join(f"'{d}'" for d in sorted(FREE_MAIL_DOMAINS))
     own = ("(SELECT lower(co.domain) FROM companies co WHERE co.id = {x}.company_id)")
+    same_domain = (f"instr({p}.email, '@') > 0 AND {domain} != '' AND {domain} NOT IN ({free}) "
+                   f"AND {_email_domain(c)} = {domain}")
     return (
         f"{c}.id != {p}.id AND ("
         f"({p}.company_id != '' AND {c}.company_id = {p}.company_id) OR "
-        f"(({p}.company_id = '' OR {c}.company_id = '') "
-        f"AND instr({p}.email, '@') > 0 AND {domain} != '' AND {domain} NOT IN ({free}) "
-        f"AND {_email_domain(c)} = {domain} "
+        f"(({p}.company_id = '' OR {c}.company_id = '') AND {same_domain} "
         f"AND ({p}.company_id = '' OR {domain} = {own.format(x=p)}) "
-        f"AND ({c}.company_id = '' OR {domain} = {own.format(x=c)})))"
+        f"AND ({c}.company_id = '' OR {domain} = {own.format(x=c)})) OR "
+        f"({p}.company_id != '' AND {c}.company_id != '' AND {same_domain} "
+        f"AND EXISTS (SELECT 1 FROM companies hq WHERE lower(hq.domain) = {domain})))"
     )
 
 
