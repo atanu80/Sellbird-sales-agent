@@ -32,19 +32,32 @@ REQUEST_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 
 
-def _token_from_json_blob(blob: str) -> Optional[str]:
+def _credential_from_json_blob(blob: str) -> tuple[Optional[str], Optional[float]]:
+    """(access token, expiry in epoch seconds or None) from one credentials blob."""
     try:
         data = json.loads(blob)
     except (json.JSONDecodeError, TypeError):
-        return None
+        return None, None
     if not isinstance(data, dict):
-        return None
+        return None, None
     oauth = data.get("claudeAiOauth")
     if isinstance(oauth, dict):
         token = oauth.get("accessToken")
         if isinstance(token, str) and token:
-            return token
-    return None
+            expires = oauth.get("expiresAt")
+            # Claude Code writes milliseconds since the epoch.
+            if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
+                return token, expires / 1000 if expires > 1e11 else float(expires)
+            return token, None
+    return None, None
+
+
+def _token_from_json_blob(blob: str) -> Optional[str]:
+    return _credential_from_json_blob(blob)[0]
+
+
+def _expired(expires: Optional[float]) -> bool:
+    return expires is not None and expires <= time.time()
 
 
 def get_oauth_token() -> Optional[str]:
@@ -52,11 +65,29 @@ def get_oauth_token() -> Optional[str]:
 
     Tries the credentials file (Linux / CLAUDE_CONFIG_DIR overrides),
     then the macOS keychain. Returns None when not logged in.
+
+    A token past its expiry is passed over for a live one: an old
+    ``.credentials.json`` left from an earlier install must not shadow the
+    keychain item Claude Code keeps refreshed (the endpoint answers an
+    expired token with a 401, and Sellbird would fall back to counting
+    calls). When every token found has expired, the first one is returned.
     """
+    first_expired: Optional[str] = None
+
+    def take(blob: str) -> Optional[str]:
+        nonlocal first_expired
+        token, expires = _credential_from_json_blob(blob)
+        if not token:
+            return None
+        if _expired(expires):
+            first_expired = first_expired or token
+            return None
+        return token
+
     creds_file = claude_config_dir() / ".credentials.json"
     try:
         if creds_file.is_file():
-            token = _token_from_json_blob(creds_file.read_text(encoding="utf-8"))
+            token = take(creds_file.read_text(encoding="utf-8"))
             if token:
                 return token
     except OSError as e:
@@ -67,7 +98,7 @@ def get_oauth_token() -> Optional[str]:
     if default_creds != creds_file:
         try:
             if default_creds.is_file():
-                token = _token_from_json_blob(default_creds.read_text(encoding="utf-8"))
+                token = take(default_creds.read_text(encoding="utf-8"))
                 if token:
                     return token
         except OSError:
@@ -78,7 +109,7 @@ def get_oauth_token() -> Optional[str]:
         # "Claude Code-credentials", but a CLAUDE_CONFIG_DIR install uses a
         # hash-suffixed service name (and the default item may hold an empty
         # token). Enumerate every matching service and take the first item
-        # with a real token.
+        # with a live token.
         for service in _keychain_services():
             try:
                 result = subprocess.run(
@@ -89,11 +120,11 @@ def get_oauth_token() -> Optional[str]:
                 logger.debug(f"Keychain lookup failed for {service}: {e}")
                 continue
             if result.returncode == 0:
-                token = _token_from_json_blob(result.stdout.strip())
+                token = take(result.stdout.strip())
                 if token:
                     return token
 
-    return None
+    return first_expired
 
 
 def _keychain_services() -> list[str]:

@@ -156,6 +156,46 @@ def test_token_from_json_blob():
     assert _token_from_json_blob(json.dumps({"other": 1})) is None
 
 
+def _creds(token, expires_ms=None):
+    oauth = {"accessToken": token}
+    if expires_ms is not None:
+        oauth["expiresAt"] = expires_ms
+    return json.dumps({"claudeAiOauth": oauth})
+
+
+def test_expired_credentials_file_does_not_shadow_keychain(tmp_path, monkeypatch):
+    """A stale .credentials.json left from an old install must not win over
+    the live keychain token (an expired token gets a 401 and Sellbird falls
+    back to counting calls)."""
+    import subprocess
+    import time
+    from sellbird.integrations import quota
+
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / ".credentials.json").write_text(
+        _creds("old-token", int((time.time() - 86400) * 1000)))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(quota.Path, "home", lambda: home)
+    monkeypatch.setattr(quota, "claude_config_dir", lambda: home / ".claude")
+    monkeypatch.setattr(quota.sys, "platform", "darwin")
+    monkeypatch.setattr(quota, "_keychain_services", lambda: ["Claude Code-credentials"])
+    live = _creds("live-token", int((time.time() + 3600) * 1000))
+    monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, stdout=live, stderr=""))
+    assert quota.get_oauth_token() == "live-token"
+
+    # Every token expired: the first one is still returned (the 401 says why).
+    monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, stdout=_creds("also-old", 1000), stderr=""))
+    assert quota.get_oauth_token() == "old-token"
+
+    # A live file token is used without asking the keychain.
+    (home / ".claude" / ".credentials.json").write_text(_creds("file-token"))
+    monkeypatch.setattr(quota.subprocess, "run", lambda *a, **k: pytest.fail("keychain read"))
+    assert quota.get_oauth_token() == "file-token"
+
+
 def test_parse_window():
     parsed = _parse_window({"utilization": 42.5, "resets_at": "2026-08-29T01:00:00Z"})
     assert parsed == {"utilization": 42.5, "resets_at": "2026-08-29T01:00:00Z"}
