@@ -1143,6 +1143,62 @@ def cmd_import(args):
     print("  Nobody was emailed. They are in People with the source \"import\".\n")
 
 
+def cmd_import_stores(args):
+    """Bring a store list in. Each store becomes a company for the fit check;
+    nobody is emailed."""
+    from pathlib import Path
+
+    from sellbird import store_lists
+    from sellbird.config import live_do_not_contact, load_config
+    from sellbird.fit_gate import gate_of
+    from sellbird.state import StateManager
+    from sellbird.textio import read_user_text
+
+    path = Path(args.file).expanduser()
+    if not path.is_file():
+        print(f"\n  No such file: {path}\n")
+        sys.exit(1)
+    stores, skipped, problems = store_lists.read_stores(
+        read_user_text(path), min_products=args.min_products, apps=args.apps,
+        country=args.country)
+    for line in problems:
+        print(f"  {line}")
+    left_out = {
+        "no_domain": "had no usable domain",
+        "few_products": f"had fewer than {args.min_products:,} products, or no count",
+        "no_app": "had none of the apps asked for",
+        "other_country": f"weren't in {args.country}",
+        "repeated": "repeated a domain already in the file",
+    }
+    for key, words in left_out.items():
+        if skipped.get(key):
+            print(f"  {skipped[key]:,} rows {words}.")
+    if not stores:
+        print("\n  Nothing to import.\n")
+        sys.exit(1)
+    config = load_config()
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+        return await store_lists.import_stores(
+            state, stores, gate=gate_of(config), do_not_contact=live_do_not_contact(config),
+            dry_run=args.dry_run)
+
+    counts = asyncio.run(_run())
+    verb = "Would add" if args.dry_run else "Added"
+    print(f"\n  {verb} {counts['added']:,} of {len(stores):,} stores as companies.")
+    for key, words in (("already_here", "already in Companies"),
+                       ("ruled_out", "ruled out by your fit rules from the name or domain"),
+                       ("junk", "not a business's own site"),
+                       ("excluded", "on your do-not-contact list")):
+        if counts[key]:
+            print(f"    {counts[key]:,} {words}")
+    if not args.dry_run and counts["added"]:
+        print("  Each one waits for the fit check, which reads its site. Nobody was emailed.")
+    print()
+
+
 def cmd_suppressions(args):
     """See, add or remove suppressed addresses and domains. Removing is yours alone."""
     from sellbird.state import StateManager
@@ -1542,6 +1598,18 @@ def main():
                      help="Skip checking each address; every one stays a guess and is never sent to")
     sub.add_argument("--dry-run", action="store_true", help="Count what would be added; change nothing")
     sub.set_defaults(func=cmd_import)
+
+    sub = subparsers.add_parser(
+        "import-stores", help="Bring in a list of online stores as companies for the fit check (emails nobody)")
+    sub.add_argument("file", help="A CSV export from a store-list service; one column must be the domain")
+    sub.add_argument("--min-products", type=int, default=0,
+                     help="Keep stores with at least this many products (250 for big catalogs)")
+    sub.add_argument("--apps", default="",
+                     help="Keep stores with one of these apps installed: a comma list, "
+                          "or 'marketplace' for eBay, Amazon, Walmart and other channel apps")
+    sub.add_argument("--country", default="", help="Keep stores in this country (e.g. US)")
+    sub.add_argument("--dry-run", action="store_true", help="Count what would be added; change nothing")
+    sub.set_defaults(func=cmd_import_stores)
 
     sub = subparsers.add_parser("leads", help="Leads that came to you; 'leads add' records one (emails nobody)")
     sub.add_argument("lead_action", nargs="?", default="list", choices=["list", "add"])
