@@ -7,6 +7,13 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+- **Three signals for selling to resellers, bin stores and liquidators.**
+  `SELLS_ON_MARKETPLACE` (the site links its own eBay, Amazon, Walmart, Etsy,
+  Whatnot, Poshmark or Mercari storefront), `PALLET_STOCK` (stock comes in by
+  the pallet or truckload) and `RUNS_ONLINE_AUCTIONS` (HiBid and similar, or
+  bidding on their own site). Free, read from the homepage, and proposed like
+  every other signal until you confirm them.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already
