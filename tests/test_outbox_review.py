@@ -234,3 +234,34 @@ def test_a_closed_role_shows_as_not_hiring_to_the_reviewer(client):
     signals = client.get("/api/outbox").json()["pending"][0]["context"]["signals"]
     hiring = [v for k, v in signals.items() if "hiring" in k.lower() or k == "HIRING_ROLE"]
     assert hiring == ["no"]
+
+
+def test_first_emails_behind_older_follow_ups_still_load(client):
+    """The queue is ordered by send time. Follow-ups planned days ago sort
+    ahead of new first emails, and a short page used to hide those first
+    emails from the Outbox."""
+    state, _ = asyncio.run(_seed(client.db_path))
+
+    async def more():
+        for n in range(150):
+            pid = await state.add_prospect(Prospect(
+                email=f"owner{n}@shop{n}.example", email_status="verified",
+                company=f"Shop {n}"))
+            # An old follow-up for someone whose first email went out...
+            await state.add_outbox_item(
+                prospect_id=pid, to_email=f"owner{n}@shop{n}.example", subject="following up",
+                body="b", send_at="2026-01-02T00:00:00", step=2, campaign_id="c-old")
+        for n in range(30):
+            pid = await state.add_prospect(Prospect(
+                email=f"new{n}@store{n}.example", email_status="verified",
+                company=f"Store {n}"))
+            # ...and new first emails, planned later.
+            await state.add_outbox_item(
+                prospect_id=pid, to_email=f"new{n}@store{n}.example", subject="hello",
+                body="b", send_at="2026-02-01T00:00:00", step=1, campaign_id="c-new")
+    asyncio.run(more())
+
+    data = client.get("/api/outbox").json()
+    assert data["pending_total"] == 181
+    assert len(data["pending"]) == 181
+    assert sum(1 for i in data["pending"] if i["step"] == 1) == 31
