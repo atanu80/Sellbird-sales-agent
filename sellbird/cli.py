@@ -923,6 +923,31 @@ def _warmup_service_check(address: str, warmup):
     return asyncio.run(_run())
 
 
+def cmd_linkedin(args):
+    """Sign in to LinkedIn by hand in a real browser window, or show the status."""
+    from sellbird.integrations import linkedin as li
+
+    if args.linkedin_action == "login":
+        print("\n  A browser window opens on LinkedIn's sign-in page.")
+        print("  Sign in there yourself, including any security check LinkedIn asks for.")
+        print("  Sellbird never sees your password: it saves the signed-in session for")
+        print("  the Scout once you reach your feed. You have 10 minutes.\n")
+        try:
+            ok = asyncio.run(li.login_by_hand(timeout_s=600))
+        except Exception as e:
+            print(f"\n  Couldn't open the browser: {e}")
+            print("  Install it with: python -m playwright install chromium\n")
+            raise SystemExit(1)
+        if not ok:
+            print("\n  Not signed in: the window was closed or 10 minutes passed. Nothing saved.\n")
+            raise SystemExit(1)
+        print("\n  Signed in. The session is saved, and the Scout uses it from its next cycle.\n")
+        return
+    saved = li.COOKIES_PATH.exists()
+    print(f"\n  Saved LinkedIn session: {'yes' if saved else 'no'}")
+    print("  To sign in by hand: sellbird linkedin login\n")
+
+
 def cmd_trulyinbox(args):
     """Connect TrulyInbox, record another warmup service, or show the status."""
     import getpass
@@ -1489,6 +1514,12 @@ def main():
     sub.add_argument("domain", nargs="?", default="",
                      help="Domain to check (default: your sending mailbox's domain)")
     sub.set_defaults(func=cmd_warmup)
+
+    sub = subparsers.add_parser(
+        "linkedin", help="Sign in to LinkedIn by hand so the Scout can use the session")
+    sub.add_argument("linkedin_action", nargs="?", default="status", choices=["status", "login"],
+                     help="'login' opens a browser to sign in by hand; default shows the status")
+    sub.set_defaults(func=cmd_linkedin)
 
     sub = subparsers.add_parser(
         "trulyinbox", help="Warmup service: connect TrulyInbox so Sellbird can read the inbox rate")
