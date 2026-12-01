@@ -7,6 +7,14 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Sellbird wakes as soon as the usage limit resets.** When the Claude or Codex
+  plan was over `usage.max_daily_claude_percent`, Sellbird slept a full hour
+  before checking again, even if the limit reset a few minutes later. Now it
+  wakes a minute after the window that was over the limit resets, and still
+  re-checks within the hour if that is further away.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already

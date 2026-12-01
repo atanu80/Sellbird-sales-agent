@@ -102,6 +102,29 @@ def sends_through_quiet_hours(config: SellbirdConfig) -> bool:
                 and email.enabled and email.provider in NATIVE_PROVIDERS)
 
 
+USAGE_LIMIT_MAX_SLEEP = 3600
+
+
+def usage_limit_sleep_seconds(resets_at: str, now: datetime | None = None) -> int:
+    """How long to wait after the usage limit stopped a cycle.
+
+    Wakes a minute after the over-limit window resets, so work resumes as
+    soon as there is room again, but never waits more than an hour (the
+    user's own use can fall back under the limit sooner) or less than one.
+    """
+    if not resets_at:
+        return USAGE_LIMIT_MAX_SLEEP
+    try:
+        at = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+    except ValueError:
+        return USAGE_LIMIT_MAX_SLEEP
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=pytz.utc)
+    now = now or datetime.now(pytz.utc)
+    wait = int((at - now).total_seconds()) + 60
+    return max(60, min(USAGE_LIMIT_MAX_SLEEP, wait))
+
+
 def seconds_until_quiet_hours_end(config: SellbirdConfig) -> int:
     """Calculate seconds until quiet hours end."""
     qh = config.usage.quiet_hours
@@ -384,12 +407,13 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             if not await brain.is_within_budget(
                 max_calls, max_percent=config.usage.max_daily_claude_percent
             ):
+                wait = usage_limit_sleep_seconds(getattr(brain, "budget_resets_at", ""))
                 logger.info(
                     f"{brain.provider_label} usage limit reached "
                     f"({config.usage.max_daily_claude_percent}% of quota or "
-                    f"{max_calls} calls). Sleeping 1h, then re-checking."
+                    f"{max_calls} calls). Sleeping {max(1, wait // 60)} min, then re-checking."
                 )
-                if await _interruptible_sleep(3600, stop_event):
+                if await _interruptible_sleep(wait, stop_event):
                     break
                 continue
 

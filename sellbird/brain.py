@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sellbird.state import StateManager
@@ -123,6 +124,9 @@ class Brain:
         self._unavailable_fingerprint = None
         self._usage_limited_until = 0.0
         self._usage_pause_recorded = False
+        # When is_within_budget last said no: the earliest reset of a quota
+        # window over the limit (ISO), so the loop can wake right then.
+        self.budget_resets_at = ""
         self._status_synced = False
         if self.provider == "codex":
             from sellbird.codex import CodexClient, CodexQuotaClient
@@ -689,6 +693,8 @@ class Brain:
                     (w["utilization"] for w in windows.values()), default=0.0
                 )
                 within = worst < max_percent
+                self.budget_resets_at = "" if within else _earliest_reset(
+                    windows, max_percent)
                 if not within:
                     resets = ", ".join(
                         f"{name} resets {w['resets_at']}"
@@ -701,6 +707,7 @@ class Brain:
                     )
                 return within
 
+        self.budget_resets_at = ""
         calls = await self.check_usage()
         return calls < max_daily_calls
 
@@ -787,3 +794,17 @@ class Brain:
             "Use the following frameworks and best practices to guide your work:\n\n"
             + "\n\n---\n\n".join(sections)
         )
+
+
+def _earliest_reset(windows: dict, max_percent: float) -> str:
+    """The soonest resets_at among windows at or over max_percent, or ""."""
+    resets = []
+    for w in windows.values():
+        if w.get("utilization", 0) < max_percent or not w.get("resets_at"):
+            continue
+        try:
+            at = datetime.fromisoformat(str(w["resets_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        resets.append(at if at.tzinfo else at.replace(tzinfo=timezone.utc))
+    return min(resets).isoformat() if resets else ""
