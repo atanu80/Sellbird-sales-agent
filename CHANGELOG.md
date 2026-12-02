@@ -13,7 +13,10 @@ minor versions can still change behaviour.
   plan was over `usage.max_daily_claude_percent`, Sellbird slept a full hour
   before checking again, even if the limit reset a few minutes later. Now it
   wakes a minute after the window that was over the limit resets, and still
-  re-checks within the hour if that is further away.
+  re-checks within the hour if that is further away. This covers Codex's
+  "out of usage" pause too: it ends when the plan's rate limits say the window
+  resets, not a fixed hour later. A reading cached before a reset no
+  longer holds work back until the cache expires.
 
 ## [0.5.0] - 2026-11-24
 

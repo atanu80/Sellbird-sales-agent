@@ -232,9 +232,9 @@ class Brain:
         from sellbird.claude_runtime import fingerprint
         return fingerprint()
 
-    async def _start_usage_pause(self):
-        self._usage_limited_until = time.monotonic() + USAGE_LIMIT_PAUSE_SECONDS
-        until = time.time() + USAGE_LIMIT_PAUSE_SECONDS
+    async def _start_usage_pause(self, seconds: float = USAGE_LIMIT_PAUSE_SECONDS):
+        self._usage_limited_until = time.monotonic() + seconds
+        until = time.time() + seconds
         resume = time.strftime("%H:%M UTC", time.gmtime(until))
         await self._record_status(
             "paused",
@@ -242,6 +242,23 @@ class Brain:
             f"after {resume}.",
             kind="usage_limit", until=until)
         self._usage_pause_recorded = True
+
+    async def _end_usage_pause_at_reset(self, max_percent: float | None):
+        """Codex's usage-limit error carries no reset time, so the pause is a
+        fixed hour. If the plan's own rate limits say the window that ran out
+        resets sooner, end the pause then instead."""
+        try:
+            windows = _drop_passed_resets(await self.quota.get_utilization())
+        except Exception as e:
+            logger.debug(f"Quota check errored: {e}")
+            return
+        limit = 100.0 if max_percent is None else min(max_percent, 100.0)
+        reset = _earliest_reset(windows or {}, limit)
+        if not reset:
+            return
+        left = datetime.fromisoformat(reset).timestamp() - time.time()
+        if left < self._usage_limited_until - time.monotonic() - 1:
+            await self._start_usage_pause(max(0.0, left))
 
     async def _expire_usage_pause(self):
         """Record recovery once a usage-limit pause has run out."""
@@ -489,7 +506,7 @@ class Brain:
                 if e.kind in _PERSISTENT_CODEX_KINDS:
                     await self._mark_unavailable(e)
                 elif e.kind == "usage_limit":
-                    await self._start_usage_pause()
+                    await self._start_usage_pause(USAGE_LIMIT_PAUSE_SECONDS)
                     invalidate = getattr(self.quota, "invalidate", None)
                     if invalidate:
                         invalidate()
@@ -678,13 +695,19 @@ class Brain:
         """
         await self._expire_usage_pause()
         if time.monotonic() < self._usage_limited_until:
+            await self._end_usage_pause_at_reset(max_percent)
+        if time.monotonic() < self._usage_limited_until:
             # Codex said the plan is out of usage: an unreadable quota must
             # not be mistaken for room to spend.
+            left = self._usage_limited_until - time.monotonic()
+            self.budget_resets_at = datetime.fromtimestamp(
+                time.time() + left, timezone.utc).isoformat()
             logger.info(f"{self.paused_reason}; waiting for it to reset.")
             return False
+        await self._expire_usage_pause()
         if max_percent is not None:
             try:
-                windows = await self.quota.get_utilization()
+                windows = _drop_passed_resets(await self.quota.get_utilization())
             except Exception as e:
                 logger.debug(f"Quota check errored: {e}")
                 windows = None
@@ -796,15 +819,35 @@ class Brain:
         )
 
 
+def _reset_time(value) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def _drop_passed_resets(windows: dict | None, now: datetime | None = None) -> dict | None:
+    """A cached reading can outlive a window's reset. A window whose reset
+    has passed counts as empty, so the gate doesn't hold work until the
+    cache expires."""
+    if not windows:
+        return windows
+    now = now or datetime.now(timezone.utc)
+    out = {}
+    for name, w in windows.items():
+        at = _reset_time(w.get("resets_at")) if w.get("resets_at") else None
+        out[name] = {**w, "utilization": 0.0, "resets_at": ""} if at and at <= now else w
+    return out
+
+
 def _earliest_reset(windows: dict, max_percent: float) -> str:
     """The soonest resets_at among windows at or over max_percent, or ""."""
     resets = []
     for w in windows.values():
         if w.get("utilization", 0) < max_percent or not w.get("resets_at"):
             continue
-        try:
-            at = datetime.fromisoformat(str(w["resets_at"]).replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        resets.append(at if at.tzinfo else at.replace(tzinfo=timezone.utc))
+        at = _reset_time(w["resets_at"])
+        if at:
+            resets.append(at)
     return min(resets).isoformat() if resets else ""
