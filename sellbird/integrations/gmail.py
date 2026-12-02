@@ -52,8 +52,19 @@ LOOPBACK_PORT = 8765
 MAX_INBOX_PAGES = 40
 # A full 7-day read runs at least this often, whatever the history says.
 FULL_READ_EVERY_SECONDS = 24 * 3600
-# Labels that mean "not a reply to handle".
-_NOT_REPLIES = frozenset({"SENT", "DRAFT", "SPAM", "TRASH"})
+# Labels that mean "not a reply to handle". Own mail and drafts never are,
+# whatever else they carry; spam and trash aren't either, except for a
+# bounce notice (see BOUNCE_QUERY).
+_OWN_MAIL = frozenset({"SENT", "DRAFT"})
+_NOT_REPLIES = _OWN_MAIL | {"SPAM", "TRASH"}
+WEEK_QUERY = "in:inbox -from:me newer_than:7d"
+# Bounce notices from the last week, wherever they are now. People read
+# "Delivery Status Notification (Failure)" on their phone and delete it
+# within minutes, so by Sellbird's next cycle it is in the trash: the inbox
+# read never sees it, and the bounce goes uncounted (the address stays
+# deliverable and the follow-ups keep going out). This listing is read with
+# includeSpamTrash, so it finds the notice there too.
+BOUNCE_QUERY = "(from:mailer-daemon OR from:postmaster) newer_than:7d"
 # Codecs Python accepts that are no real mail charset (see _extract_text).
 _NOT_MAIL_CHARSETS = frozenset({"punycode", "idna", "utf_7", "unicode_escape", "raw_unicode_escape"})
 MAX_DECODE_BYTES = 200_000
@@ -73,6 +84,11 @@ def _entry_id(entry, page: int) -> str:
 
 
 TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
+
+
+def _page_size(limit) -> int:
+    """A /messages page size Gmail accepts (1 to 500)."""
+    return max(1, min(500, int(limit)))
 
 
 def _load_token() -> dict | None:
@@ -316,16 +332,22 @@ class GmailProvider(MailProvider):
             changed = await self._read_history(self._history_id)
             if changed is not None:
                 messages, marker = changed
+                have = {m.provider_id for m in messages}
                 verified = False
                 if self._verify_week:
                     # The full read listed through Gmail search, which can lag
                     # new mail by seconds: a reply just under the marker could
                     # be in neither read. A cycle later the index has caught
                     # up, so the first history read lists the week once more.
-                    have = {m.provider_id for m in messages}
                     messages = messages + [m for m in await self._read_week(limit, prune=False)
                                            if m.provider_id not in have]
                     verified = True
+                else:
+                    # History is filtered to the inbox, so a bounce notice
+                    # the user has already trashed may not be in it. The
+                    # trash and spam are checked for bounces every cycle
+                    # (one request: the ids are cached once read).
+                    messages = messages + await self._read_bounces(_page_size(limit), have)
                 self._pending = (marker, False, verified)
                 return messages
             logger.info("Gmail: the history marker has expired; reading the last week in full.")
@@ -433,59 +455,99 @@ class GmailProvider(MailProvider):
             if got is _GONE:
                 continue
             msg, labels = got
-            # Sellbird's own mail and drafts aren't replies; a message added
-            # outside the inbox counts once it's moved in (labelsAdded).
+            if labels & _OWN_MAIL:
+                # Sellbird's own mail and drafts aren't replies.
+                continue
+            if msg and msg.is_bounce:
+                # A bounce counts wherever it is now, the trash included:
+                # the user may have read and deleted it before this cycle.
+                out.append(msg)
+                continue
+            # Trashed or spam mail isn't a reply; a message added outside
+            # the inbox counts once it's moved in (labelsAdded).
             if labels & _NOT_REPLIES or (not moved_in and "INBOX" not in labels):
                 continue
             if msg:
                 out.append(msg)
         return out, str(marker)
 
-    async def _read_week(self, limit: int, prune: bool = True) -> list[InboundMessage]:
-        """The complete 7-day inbox, or raise. ``limit`` is a page size,
-        not a cap: a reply beyond the first page must still stop its
-        follow-ups. Bounded like the Graph provider (MAX_INBOX_PAGES of
-        Gmail's largest pages, which are ids only), never partial."""
-        params = {"q": "in:inbox -from:me newer_than:7d",
-                  "maxResults": max(1, min(500, int(limit)))}
-        out = []
-        seen_ids = set()
+    async def _list_ids(self, params: dict, what: str):
+        """Yield (page, message id) for every message a /messages listing
+        matches, following every page, or raise. Bounded (MAX_INBOX_PAGES of
+        Gmail's largest pages, which are ids only) and never partial: a
+        listing that can't be finished raises rather than returning what it
+        had, since a reply or bounce on a later page must still count."""
+        params = dict(params)
         seen_tokens = set()
         for page in range(1, MAX_INBOX_PAGES + 1):
             listing = await self._request("GET", "/messages", params=dict(params))
             if not isinstance(listing, dict):
-                raise GmailError(f"inbox page {page}: could not read messages")
+                raise GmailError(f"{what} page {page}: could not read messages")
             # Gmail omits 'messages' when a successful query has no matches.
             messages = listing.get("messages", [])
             if not isinstance(messages, list):
-                raise GmailError(f"inbox page {page}: messages is not a list")
+                raise GmailError(f"{what} page {page}: messages is not a list")
             for stub in messages:
                 msg_id = stub.get("id") if isinstance(stub, dict) else None
                 if not isinstance(msg_id, str) or not msg_id:
-                    raise GmailError(f"inbox page {page}: message has no id")
-                if msg_id in seen_ids:
-                    continue
-                seen_ids.add(msg_id)
-                got = await self._fetch(msg_id, f"inbox page {page}")
-                if got is _GONE:          # deleted since the listing
-                    continue
-                if got[0]:
-                    out.append(got[0])
+                    raise GmailError(f"{what} page {page}: message has no id")
+                yield page, msg_id
             token = listing.get("nextPageToken")
             if token is None:
-                # A complete read: forget what has left the week's window
-                # (not on a recheck, which shouldn't drop what history fetched).
-                if prune:
-                    self._read_cache = {k: v for k, v in self._read_cache.items() if k in seen_ids}
-                    self._label_cache = {k: v for k, v in self._label_cache.items() if k in seen_ids}
-                return out
+                return
             if not isinstance(token, str) or not token or token in seen_tokens:
-                raise GmailError(f"inbox page {page}: invalid or repeated nextPageToken")
+                raise GmailError(f"{what} page {page}: invalid or repeated nextPageToken")
             seen_tokens.add(token)
             params["pageToken"] = token
         raise GmailError(
-            f"inbox has more than {MAX_INBOX_PAGES} pages; refusing a partial read"
+            f"{what} has more than {MAX_INBOX_PAGES} pages; refusing a partial read"
         )
+
+    async def _read_week(self, limit: int, prune: bool = True) -> list[InboundMessage]:
+        """The complete 7-day inbox, plus the week's bounce notices wherever
+        they are now, or raise. ``limit`` is a page size, not a cap: a reply
+        beyond the first page must still stop its follow-ups."""
+        page_size = _page_size(limit)
+        out = []
+        seen_ids = set()
+        async for page, msg_id in self._list_ids(
+                {"q": WEEK_QUERY, "maxResults": page_size}, "inbox"):
+            if msg_id in seen_ids:
+                continue
+            seen_ids.add(msg_id)
+            got = await self._fetch(msg_id, f"inbox page {page}")
+            if got is _GONE:          # deleted since the listing
+                continue
+            if got[0]:
+                out.append(got[0])
+        out.extend(await self._read_bounces(page_size, seen_ids))
+        if prune:
+            # A complete read: forget what has left the week's window
+            # (not on a recheck, which shouldn't drop what history fetched).
+            self._read_cache = {k: v for k, v in self._read_cache.items() if k in seen_ids}
+            self._label_cache = {k: v for k, v in self._label_cache.items() if k in seen_ids}
+        return out
+
+    async def _read_bounces(self, page_size: int, seen_ids: set) -> list[InboundMessage]:
+        """The week's bounce notices that ``seen_ids`` doesn't already hold,
+        from the trash and spam as well as the inbox, or raise. Only what
+        looks like a bounce is returned (BOUNCE_QUERY matches the sender,
+        looks_like_bounce decides), never own mail or drafts, so an ordinary
+        trashed or spam message stays ignored. Adds what it read to
+        ``seen_ids``."""
+        out = []
+        params = {"q": BOUNCE_QUERY, "maxResults": page_size, "includeSpamTrash": "true"}
+        async for page, msg_id in self._list_ids(params, "bounces"):
+            if msg_id in seen_ids:
+                continue
+            seen_ids.add(msg_id)
+            got = await self._fetch(msg_id, f"bounces page {page}")
+            if got is _GONE:
+                continue
+            msg, labels = got
+            if msg and msg.is_bounce and not labels & _OWN_MAIL:
+                out.append(msg)
+        return out
 
     @staticmethod
     def _parse_message(data: dict) -> InboundMessage | None:

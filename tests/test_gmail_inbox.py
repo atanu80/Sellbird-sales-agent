@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from sellbird.integrations import gmail as gmail_mod
 from sellbird.integrations.gmail import GmailProvider
 
 
@@ -16,13 +17,26 @@ def message(message_id, sender='person@example.test', body='Hello'):
     }}
 
 
-def provider(responses):
+def provider(responses, bounces=None):
     p = GmailProvider(SimpleNamespace(), SimpleNamespace())
     p._token = AsyncMock(return_value='synthetic-token')   # never the real sign-in
     # These tests are about the complete 7-day read: no history marker, so
     # every get_replies is that read (tests/test_gmail_history.py covers the rest).
     p._current_history_id = AsyncMock(return_value=None)
-    p._request = AsyncMock(side_effect=responses)
+    # ``responses`` script the inbox listing and the message fetches, in
+    # order. Each read also lists the week's bounce notices (trash and spam
+    # included); that listing answers ``bounces`` (empty unless given), so
+    # it never consumes a scripted response (tests/test_trashed_bounces.py
+    # covers it).
+    queue = list(responses)
+
+    async def request(method, path, **kw):
+        if (kw.get('params') or {}).get('q') == gmail_mod.BOUNCE_QUERY:
+            return bounces if bounces is not None else {}
+        if not queue:
+            raise AssertionError(f'no scripted response left for {method} {path}')
+        return queue.pop(0)
+    p._request = AsyncMock(side_effect=request)
     return p
 
 
@@ -106,7 +120,7 @@ async def test_message_repeated_across_pages_is_read_once():
         {'messages': [{'id': 'm1'}, {'id': 'm2'}]}, message('m2'),
     ])
     assert [m.provider_id for m in await p.get_replies()] == ['m1', 'm2']
-    assert p._request.await_count == 4
+    assert p._request.await_count == 5      # two pages, two messages, the bounce check
 
 
 @pytest.mark.asyncio
@@ -169,7 +183,7 @@ async def test_a_failed_read_keeps_what_it_did_read():
     with pytest.raises(RuntimeError):
         await p.get_replies()
     assert p._read_cache.get('m1') is not None                 # read fine: kept
-    p._request = AsyncMock(side_effect=[{'messages': [{'id': 'm1'}]}])
+    p._request = AsyncMock(side_effect=[{'messages': [{'id': 'm1'}]}, {}])   # the week, the bounce check
     assert [m.provider_id for m in await p.get_replies()] == ['m1']
 
 

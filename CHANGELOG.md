@@ -7,6 +7,19 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A bounce you already deleted still counts (Gmail).** Reading "Delivery
+  Status Notification (Failure)" on your phone and deleting it put the notice
+  in the trash before Sellbird's next cycle, and the inbox read skips the
+  trash: the address stayed deliverable, the follow-ups kept going out, and
+  the bounce never reached the kill-switch count. Gmail now also lists the
+  week's bounce notices from the trash and spam on every read (one request;
+  nothing is read twice), and a bounce the history read finds counts whatever
+  labels it carries now. Ordinary trashed or spam mail is still ignored, and
+  your own sent mail is never a bounce. Microsoft 365 and IMAP still see only
+  bounces left in the inbox.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already

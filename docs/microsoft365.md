@@ -107,7 +107,9 @@ To make sure nobody else in the tenant can use the app, go to
 - **Your inbox is left alone.** Each cycle, Sellbird reads the last 7 days of
   the inbox, newest first, all of it (page by page), and skips your own mail. It never marks anything
   read, moves it or deletes it. It keeps its own record of what it has
-  handled.
+  handled. A bounce notice counts only while it is in the inbox: if you
+  delete one before the next cycle has run, Sellbird doesn't see it (on
+  Gmail it also checks the trash and spam for bounces).
 - **It only acts as the right mailbox.** If the signed-in mailbox isn't
   `persona.email`, every read and send is refused with a message saying so.
   This catches the common mistake of signing in as the admin who approved

@@ -28,7 +28,7 @@ your explicit choice.
 2. Set up **SPF, DKIM and DMARC** on it. Without all three, Gmail junks you. `sellbird warmup` checks them, plus domain age, blocklists, your warmup progress and bounce rate, and ends with READY / NOT READY. It only reads public DNS and Sellbird's own records.
 3. **Warm up for 2–4 weeks** before real volume, and keep warmup running after. We recommend [TrulyInbox](https://trulyinbox.com/?via=sellbird); see [Warmup with TrulyInbox](#warmup-with-trulyinbox).
 4. **Ramp slowly** — 10–20/day per inbox, adding ~5/day. The `max_daily_sends: 50` default is a ceiling, not a target. Set `channels.email.warmup.start_date` and Sellbird does this for you (Gmail, Microsoft, SMTP; Instantly has its own warmup): no cold email for `min_days`, then a cold-email cap that climbs by `daily_increase` a day. Replies always go out.
-5. **Watch bounces.** Above ~3%, stop and fix list quality. Sellbird trips its own kill switch past your configured threshold.
+5. **Watch bounces.** Above ~3%, stop and fix list quality. Sellbird trips its own kill switch past your configured threshold. Deleting a bounce notice doesn't hide it: on Gmail, Sellbird also checks the trash and spam for them every cycle. On Microsoft 365 and IMAP it only sees bounces still in the inbox, so leave them there until the next cycle has run.
 
 *None of this is legal advice. Sending at scale or into regulated industries? Talk to a lawyer.*
 

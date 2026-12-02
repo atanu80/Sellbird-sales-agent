@@ -32,6 +32,7 @@ class FakeGmail:
     def __init__(self):
         self.profile_history = "100"
         self.inbox = []
+        self.bounces = []       # what BOUNCE_QUERY lists (tests/test_trashed_bounces.py)
         self.history = {}
         self.messages = {}
         self.calls = []
@@ -42,7 +43,8 @@ class FakeGmail:
         if path == "/profile":
             return {"historyId": self.profile_history}
         if path == "/messages":
-            return {"messages": [{"id": m} for m in self.inbox]} if self.inbox else {}
+            ids = self.bounces if params.get("q") == gmail_mod.BOUNCE_QUERY else self.inbox
+            return {"messages": [{"id": m} for m in ids]} if ids else {}
         if path == "/history":
             pages = self.history.get(params["startHistoryId"])
             if pages == 404:
@@ -52,7 +54,10 @@ class FakeGmail:
         return self.messages.get(mid)
 
     def paths(self):
-        return [p for p, _ in self.calls]
+        """Every request but the bounce check, which every read makes once
+        (one /messages listing with BOUNCE_QUERY), so these say what the
+        inbox read itself did."""
+        return [p for p, params in self.calls if params.get("q") != gmail_mod.BOUNCE_QUERY]
 
 
 def provider(fake):
@@ -261,8 +266,9 @@ async def test_an_unsubscribe_seen_only_in_history_stops_the_follow_up(monkeypat
     await _approved_item(harness.state)                       # a follow-up to Bob, due now
     calls.clear()
     await harness.run_cycles(1)
-    # history, the unsubscribe, and the week once more (search-index lag)
-    assert [r.url.path.rsplit("/", 1)[1] for r in calls] == ["history", "stop", "messages"]
+    # history, the unsubscribe, the week once more (search-index lag) and
+    # the week's bounce notices (trash included)
+    assert [r.url.path.rsplit("/", 1)[1] for r in calls] == ["history", "stop", "messages", "messages"]
     assert await harness.state.is_reply_processed("stop")
     assert len(await harness.state.get_outbox(status="cancelled")) == 1
     assert p._history_id == "2"

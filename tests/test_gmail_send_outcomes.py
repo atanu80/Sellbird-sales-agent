@@ -169,6 +169,8 @@ async def test_transport_second_page_unsubscribe_precedes_send(monkeypatch, tmp_
             return httpx.Response(200, json=message('old'))
         if path.endswith('/messages/stop'):
             return httpx.Response(200, json=message('stop', 'bob@beta.com', 'unsubscribe'))
+        if request.url.params.get('q') == gmail.BOUNCE_QUERY:
+            return httpx.Response(200, json={})         # the bounce check: nothing
         if request.url.params.get('pageToken') == 'next':
             return httpx.Response(200, json={'messages': [{'id': 'stop'}]})
         return httpx.Response(200, json={
@@ -179,7 +181,8 @@ async def test_transport_second_page_unsubscribe_precedes_send(monkeypatch, tmp_
     await harness.run_cycles(1)
     assert await harness.state.is_reply_processed('stop')
     assert len(await harness.state.get_outbox(status='cancelled')) == 1
-    pages = [r for r in calls if r.url.path.endswith('/messages')]
+    pages = [r for r in calls if r.url.path.endswith('/messages')
+             and r.url.params.get('q') != gmail.BOUNCE_QUERY]
     assert len(pages) == 2
     assert pages[1].url.params['pageToken'] == 'next'
     assert pages[0].url.params['q'] == pages[1].url.params['q']
