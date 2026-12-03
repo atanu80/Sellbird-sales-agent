@@ -7,6 +7,15 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Claude pause clears itself once Claude works again.** When the Claude
+  CLI failed its isolation check, Sellbird recorded a pause, and only the same
+  process could clear it. After a restart with a fixed CLI, every call
+  succeeded but the dashboard and `sellbird status` kept saying "Sellbird's
+  model is paused". The first healthy check after a restart now clears a stored
+  setup pause, as it already did for Codex.
+
 ## [0.5.0] - 2026-11-24
 
 **Your sales team, inside your agent.** Sellbird now lives where you already

@@ -228,6 +228,38 @@ async def test_claude_preflight_sends_no_prompt(state, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["preflight", "think"])
+async def test_claude_clears_a_pause_recorded_before_a_restart(state, monkeypatch, first):
+    """A Claude setup pause from an earlier process must not keep showing on
+    the dashboard once the CLI is fixed and the next process finds it healthy."""
+    import json
+    await state.set_setting(brain_mod.BRAIN_STATUS_KEY, json.dumps(
+        {"provider": "claude", "status": "paused", "reason": "old", "since": "x",
+         "kind": "setup"}))
+    brain = Brain(state)  # a new process: nothing in memory says it paused
+    if first == "preflight":
+        assert await brain.preflight() == ""
+    else:
+        _capture_exec(monkeypatch)
+        await brain.think("hi")
+    stored = json.loads(await state.get_setting(brain_mod.BRAIN_STATUS_KEY))
+    assert stored["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_claude_keeps_a_usage_limit_pause_from_before_a_restart(state):
+    """A usage-limit pause still running isn't a setup problem: a healthy CLI
+    says nothing about it, so the restart leaves it in place."""
+    import json
+    import time
+    paused = {"provider": "claude", "status": "paused", "reason": "limit", "since": "x",
+              "kind": "usage_limit", "until": time.time() + 600}
+    await state.set_setting(brain_mod.BRAIN_STATUS_KEY, json.dumps(paused))
+    assert await Brain(state).preflight() == ""
+    assert json.loads(await state.get_setting(brain_mod.BRAIN_STATUS_KEY)) == paused
+
+
+@pytest.mark.asyncio
 async def test_codex_pause_is_sticky_until_the_login_or_cli_changes(state):
     import json
     brain = _codex_brain(state, [])

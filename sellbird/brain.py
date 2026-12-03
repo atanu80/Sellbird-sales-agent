@@ -191,21 +191,28 @@ class Brain:
             logger.info(
                 f"Codex ready: supported CLI, isolation verified, login and account "
                 f"valid, model {self.model or 'auto'} usable with no tools (no prompt sent).")
-            # A pause recorded before a restart must not outlive the problem.
-            self._status_synced = True
-            try:
-                stored = parse_brain_status(await self.state.get_setting(BRAIN_STATUS_KEY))
-            except Exception:
-                stored = {}
-            until = stored.get("until")
-            if (stored.get("status") == "paused" and stored.get("kind") == "usage_limit"
-                    and isinstance(until, (int, float)) and until > time.time()):
-                # Still inside a usage-limit pause recorded before a restart.
-                self._usage_limited_until = time.monotonic() + (until - time.time())
-                self._usage_pause_recorded = True
-            elif stored.get("status") == "paused":
-                await self._mark_available()
+            await self._sync_stored_status()
         return ""
+
+    async def _sync_stored_status(self):
+        """Once per process, after the provider first checks out healthy: a
+        pause recorded before a restart must not outlive the problem, or the
+        dashboard keeps saying the brain is paused while every call works."""
+        self._status_synced = True
+        try:
+            stored = parse_brain_status(await self.state.get_setting(BRAIN_STATUS_KEY))
+        except Exception:
+            stored = {}
+        if stored.get("provider", self.provider) != self.provider:
+            return  # another provider's pause is not ours to clear
+        until = stored.get("until")
+        if (stored.get("status") == "paused" and stored.get("kind") == "usage_limit"
+                and isinstance(until, (int, float)) and until > time.time()):
+            # Still inside a usage-limit pause recorded before a restart.
+            self._usage_limited_until = time.monotonic() + (until - time.time())
+            self._usage_pause_recorded = True
+        elif stored.get("status") == "paused":
+            await self._mark_available()
 
     async def _claude_preflight(self) -> str:
         """Claude: the installed CLI must support every isolation flag
@@ -220,6 +227,8 @@ class Brain:
             return self.unavailable
         if self.unavailable:
             await self._mark_available()
+        elif not self._status_synced:
+            await self._sync_stored_status()
         return ""
 
     def _fingerprint(self):
@@ -312,6 +321,8 @@ class Brain:
             return ""
         if self.unavailable:
             await self._mark_available()
+        elif not self._status_synced:
+            await self._sync_stored_status()
 
         # The prompt always travels on stdin: argv is visible to other local
         # users, Windows caps it at ~32k chars, and .cmd shims re-parse it.
